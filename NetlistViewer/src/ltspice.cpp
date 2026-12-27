@@ -304,7 +304,7 @@ void Converter::addCustomDevice(const svBaseDevice& dev, const wxString& name, c
     for (unsigned int i=0; i<dev.getNodesCount(); i++)
     {
         const wxPoint pin = unrotated->getRelativeGridNodePosition(i)*UNIT;
-        const char* side = !block ? "NONE 0" : block->isRightPin(i) ? "RIGHT 56" : "LEFT 56";
+        const char* side = !block || block->isOpAmp() ? "NONE 0" : block->isRightPin(i) ? "RIGHT 56" : "LEFT 56";
         symbol += wxString::Format("PIN %d %d %s\nPINATTR PinName %s\nPINATTR SpiceOrder %u\n", pin.x, pin.y, side,
                                    block ? block->getPinName(i) : wxString::Format("%u", i+1), i+1);
 
@@ -395,8 +395,33 @@ void Converter::addTransistor(const svTransistorDevice& dev, const wxString& val
 
 void Converter::addBlock(const svBlock& dev, const wxString& value)
 {
+    const wxString name = dev.getSPICEid() == 'X' ? value.BeforeFirst(' ') : wxString(dev.getSPICEid());
     svBlock unrotated(dev);
     unrotated.setRotation(SVR_0);
+
+    if (dev.isOpAmp())
+    {
+        // the same triangle of svBlock::draw(), relative to the zero-th node
+        const wxRect2DDouble body = unrotated.getBodyRect();
+        const int x = wxRound(body.GetLeft()*UNIT), y = wxRound(body.GetTop()*UNIT);
+        const auto line = [&](int x1, int y1, int x2, int y2) {
+            return wxString::Format("LINE Normal %d %d %d %d\n", x + x1, y + y1, x + x2, y + y2);
+        };
+        wxString art = line(0, 0, 3*UNIT, 3*UNIT/2) + line(3*UNIT, 3*UNIT/2, 0, 3*UNIT) + line(0, 3*UNIT, 0, 0) +
+                       line(24, UNIT/2, 48, UNIT/2) + line(24, 5*UNIT/2, 48, 5*UNIT/2) +
+                       line(36, 5*UNIT/2 - 12, 36, 5*UNIT/2 + 12);
+        for (unsigned int i=0; i<dev.getNodesCount(); i++)
+        {
+            const wxPoint pin = unrotated.getRelativeGridNodePosition(i)*UNIT, dir = dev.getPinDirection(i);
+            const int length = dir.y != 0 ? 5*UNIT/4 : UNIT/2;
+            art += wxString::Format("LINE Normal %d %d %d %d\n", pin.x, pin.y, pin.x - dir.x*length, pin.y - dir.y*length);
+        }
+        art += wxString::Format("WINDOW 0 %d %d Left 2\nWINDOW 3 %d %d Left 2\n",
+                                x + 3*UNIT/2 + 16, y - 12, x + 3*UNIT/2 + 16, y + 20);
+        addCustomDevice(dev, name, art, "", value);
+        return;
+    }
+
     const int left = unrotated.getLeftmostGridNodePosition()*UNIT, right = unrotated.getRightmostGridNodePosition()*UNIT,
               top = unrotated.getTopmostGridNodePosition()*UNIT - UNIT/2,
               bottom = unrotated.getBottommostGridNodePosition()*UNIT + UNIT/2;
@@ -411,7 +436,6 @@ void Converter::addBlock(const svBlock& dev, const wxString& value)
     art += wxString::Format("WINDOW 0 %d %d Bottom 2\nWINDOW 3 %d %d Bottom 2\n",
                             (left+right)/2, top - 32, (left+right)/2, top - 4);
 
-    const wxString name = dev.getSPICEid() == 'X' ? value.BeforeFirst(' ') : wxString(dev.getSPICEid());
     addCustomDevice(dev, name, art, "", value);
 }
 

@@ -785,6 +785,23 @@ static bool textConflicts(const svBaseDevice* a, const svBaseDevice* b)
                                           rc.right - rc.left + 0.5, rc.bottom - rc.top + 0.5));
 }
 
+//! Returns true if the name of a power supply is over the marker of the other device.
+static bool markersConflict(const svBaseDevice* a, const svBaseDevice* b)
+{
+    for (unsigned int i=0; i<a->getNodesCount(); i++)
+    {
+        const wxPoint dir = a->getRelativeGridNodeDirection(i);
+        if (!isPowerNode(a->getNode(i)) || dir.y == 0)
+            continue;
+        const wxPoint name = a->getGridPosition() + a->getRelativeGridNodePosition(i) + dir*2;
+        for (unsigned int j=0; j<b->getNodesCount(); j++)
+            if ((b->getNode(j) == svGroundNode || isPowerNode(b->getNode(j))) &&
+                name == b->getGridPosition() + b->getRelativeGridNodePosition(j) + b->getRelativeGridNodeDirection(j))
+                return true;
+    }
+    return false;
+}
+
 static bool placementConflicts(size_t deviceIdx,
                                const svBaseDeviceArray& devices,
                                const std::vector<bool>& placed)
@@ -795,6 +812,8 @@ static bool placementConflicts(size_t deviceIdx,
         if (i == deviceIdx || !placed[i])
             continue;
         if (placementRectsOverlap(candidate, getPlacementRect(devices[i])))
+            return true;
+        if (markersConflict(devices[deviceIdx], devices[i]) || markersConflict(devices[i], devices[deviceIdx]))
             return true;
         if (textConflicts(devices[deviceIdx], devices[i]) || textConflicts(devices[i], devices[deviceIdx]))
             return true;
@@ -1007,6 +1026,25 @@ void svCircuit::checkLoadedDevices()
     }
 }
 
+//! Returns false if the output of the given operational amplifier is not on the same side of the
+//! original one. It's needed because the original symbols can be mirrored, while ours can't.
+static bool hasSameDirection(const svBlock& opAmp, const std::vector<std::optional<wxPoint>>& pins)
+{
+    wxPoint original, ours;     // from the inputs to the output
+    for (unsigned int i=0; i<opAmp.getNodesCount(); i++)
+    {
+        const wxPoint dir = opAmp.getPinDirection(i);
+        if (dir.x == 0)
+            continue;           // a power supply
+        if (i >= pins.size() || !pins[i])
+            return true;
+        const int weight = dir.x > 0 ? 2 : -1;      // there are two inputs
+        original += *pins[i]*weight;
+        ours += opAmp.getRelativeGridNodePosition(i)*weight;
+    }
+    return std::abs(original.x) >= std::abs(original.y) ? original.x*ours.x > 0 : original.y*ours.y > 0;
+}
+
 //! The grid points used by some devices.
 class OccupiedPoints
 {
@@ -1096,7 +1134,10 @@ static void placeLike(svBaseDevice* device, const std::vector<std::optional<wxPo
             error += std::hypot(offset.x - mean.x, offset.y - mean.y);
 
         // the boxes are different from the original ones: rotate them only if they are really similar
-        if (rotation != SVR_0 && !device->getBodyPoints().empty() && device->getNodesCount() > 3)
+        const auto* block = dynamic_cast<const svBlock*>(device);
+        if (block && block->isOpAmp() && !hasSameDirection(*block, pins))
+            error += 1000;
+        if (rotation != SVR_0 && block && !block->isOpAmp() && device->getNodesCount() > 3)
             error = error*2 + 0.1;
         if (error < bestError - 1e-6)
         {
@@ -2233,12 +2274,12 @@ static bool areOverlapped(const wxRect2DDouble& a, const wxRect2DDouble& b)
 void svCircuit::placeTexts() const
 {
     // the things which can be under a text and how bad it is
-    struct Obstacle { wxRect2DDouble area; int cost; size_t device; };
+    struct Obstacle { wxRect2DDouble area; int cost; };
     constexpr int COST_WIRE = 10, COST_SYMBOL = 40, COST_TEXT = 50, COST_OUTSIDE = 1000;
     std::vector<Obstacle> obstacles;
     const auto addLine = [&obstacles](const wxPoint& a, const wxPoint& b) {
         obstacles.push_back({ wxRect2DDouble(std::min(a.x, b.x), std::min(a.y, b.y), std::abs(a.x-b.x), std::abs(a.y-b.y)),
-                              COST_WIRE, size_t(wxNOT_FOUND) });
+                              COST_WIRE });
     };
     for (const auto& net : m_routes)
         for (const auto& [from, to] : net.edges)
@@ -2252,10 +2293,11 @@ void svCircuit::placeTexts() const
         m_textPlacements.push_back(device->getDefaultTextPlacement());
 
         const wxPoint pos = device->getGridPosition();
-        wxRect2DDouble body = device->getTextAnchor();
-        body.Offset(wxPoint2DDouble(pos.x, pos.y));
-        body.Inset(body.m_width > 0 ? 0 : -0.25, body.m_height > 0 ? 0 : -0.25);
-        obstacles.push_back({ body, COST_SYMBOL, i });
+        for (wxRect2DDouble area : device->getTextObstacles())
+        {
+            area.Offset(wxPoint2DDouble(pos.x, pos.y));
+            obstacles.push_back({ area, COST_SYMBOL });
+        }
 
         for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
@@ -2266,13 +2308,13 @@ void svCircuit::placeTexts() const
             const wxPoint pt = pos + device->getRelativeGridNodePosition(j), dir = device->getRelativeGridNodeDirection(j);
             const wxPoint marker = pt + dir;
             addLine(pt, marker);
-            obstacles.push_back({ wxRect2DDouble(marker.x - 0.33, marker.y - 0.33, 0.66, 0.66), COST_SYMBOL, size_t(wxNOT_FOUND) });
+            obstacles.push_back({ wxRect2DDouble(marker.x - 0.33, marker.y - 0.33, 0.66, 0.66), COST_SYMBOL });
             if (power)
             {
                 const double width = 0.22*node.size();
                 const wxPoint2DDouble center(marker.x + dir.x*(0.4 + width/2), marker.y + dir.y*0.6);
                 obstacles.push_back({ wxRect2DDouble(center.m_x - width/2, center.m_y - 0.25, width, 0.5),
-                                      COST_TEXT, size_t(wxNOT_FOUND) });
+                                      COST_TEXT });
             }
         }
     }
@@ -2281,8 +2323,8 @@ void svCircuit::placeTexts() const
         wxRect2DDouble text = m_devices[idx]->getTextRect(placement);
         int cost = text.GetLeft() < 0 || text.GetTop() < 0 ? COST_OUTSIDE : 0;
         text.Inset(0.02, 0.1);       // the wires can touch the border
-        for (const auto& [area, obstacleCost, device] : obstacles)
-            if (device != idx && areOverlapped(text, area))
+        for (const auto& [area, obstacleCost] : obstacles)
+            if (areOverlapped(text, area))
                 cost += obstacleCost;
         for (size_t i=0; i<m_devices.size(); i++)
             if (i != idx && areOverlapped(text, m_devices[i]->getTextRect(m_textPlacements[i])))

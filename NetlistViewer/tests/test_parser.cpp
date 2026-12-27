@@ -8,6 +8,7 @@
 #include <wx/fileconf.h>
 #include <wx/filename.h>
 #include <wx/sstream.h>
+#include <wx/tokenzr.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -230,6 +231,39 @@ static void testBlocks()
             const wxPoint pin = dev->getRelativeGridNodePosition(j);
             CHECK(!std::ranges::contains(body, pin));
             CHECK(std::ranges::contains(body, pin - dev->getRelativeGridNodeDirection(j)));
+        }
+    }
+
+    // the operational amplifiers are recognized by the names of their pins
+    for (const auto& [pins, opAmp] : { std::pair{"inp inn vcc vee out", true}, {"In+ In- V+ V- OUT", true}, {"out in- in+", true},
+                                       {"+IN -IN VS OUT", true}, {"in+ in- vcc vee out shdn", false}, {"in+ in- out out", false},
+                                       {"inp vcc vee out", false}, {"1 2 3 4 5", false} })
+    {
+        const size_t count = wxStringTokenize(pins).size();
+        wxString nodes;
+        for (size_t i=0; i<count; i++)
+            nodes += wxString::Format(" n%zu", i);
+        arr.clear();
+        CHECK(svParserSPICE().parse(arr, "X1" + nodes + " amp\n.subckt amp " + pins + "\nR1 in out 1k\n.ends"));
+        auto* block = dynamic_cast<svBlock*>(arr.at(0).getDevices().at(0));
+        CHECK(block && block->isOpAmp() == opAmp);
+        for (int i=0; block && opAmp && i<4; i++, block->rotateClockwise())
+        {
+            CHECK(block->getRelativeGridNodePosition(0u) == wxPoint(0,0));
+            CHECK(countRightPins(arr[0]) == 1);
+            const auto body = block->getBodyPoints();
+            wxRect2DDouble text = block->getTextRect();
+            text.Offset(-wxPoint2DDouble(block->getGridPosition().x, block->getGridPosition().y));
+            text.Inset(0.02, 0.02);         // it can touch the border
+            for (const wxRect2DDouble& area : block->getTextObstacles())
+                CHECK(area.GetRight() <= text.GetLeft() || area.GetLeft() >= text.GetRight() ||
+                      area.GetBottom() <= text.GetTop() || area.GetTop() >= text.GetBottom());
+            for (unsigned int j=0; j<block->getNodesCount(); j++)
+            {
+                const wxPoint pin = block->getRelativeGridNodePosition(j);
+                CHECK(!std::ranges::contains(body, pin));
+                CHECK(std::ranges::contains(body, pin - block->getRelativeGridNodeDirection(j)));
+            }
         }
     }
 
@@ -871,6 +905,27 @@ static void testLTspiceImport()
     CHECK(arr && arr->size() == 1 && (*arr)[0].isPlaced());
     const auto& devices = (*arr)[0].getDevices();
     CHECK(devices.size() == 2 && devices[1]->getGridPosition() == devices[0]->getGridPosition() + wxPoint(10, 0));
+
+    // the output of a mirrored amplifier must remain on the same side
+    const auto opAmpLoader = [](const wxString& name, bool) -> std::optional<wxString> {
+        if (!name.Lower().Contains("amp1"))
+            return std::nullopt;
+        wxString asy = "Version 4\nSymbolType CELL\nSYMATTR Prefix X\nSYMATTR Value amp1\n";
+        int order = 1;
+        for (const char* pin : { "-32 16|In+", "-32 -16|In-", "0 -32|V+", "0 32|V-", "32 0|OUT" })
+            asy += "PIN " + wxString(pin).BeforeFirst('|') + " NONE 0\nPINATTR PinName " + wxString(pin).AfterFirst('|') +
+                   wxString::Format("\nPINATTR SpiceOrder %d\n", order++);
+        return asy;
+    };
+    for (const auto& [orientation, direction] : { std::pair{"R0", wxPoint(1,0)}, {"R90", wxPoint(0,1)}, {"R180", wxPoint(-1,0)},
+                                                  {"R270", wxPoint(0,-1)}, {"M0", wxPoint(-1,0)}, {"M180", wxPoint(1,0)} })
+    {
+        const auto amp = importLTspice(wxString("Version 4\nSHEET 1 0 0\nSYMBOL amp1 320 320 ") + orientation +
+                                       "\nSYMATTR InstName U1\n", "t", opAmpLoader);
+        CHECK(amp && (*amp)[0].getDevices().size() == 1);
+        const auto* block = amp ? dynamic_cast<const svBlock*>((*amp)[0].getDevices().at(0)) : nullptr;
+        CHECK(block && block->isOpAmp() && block->getRelativeGridNodeDirection(4) == direction);
+    }
 
     // unless they are too far
     const auto distant = importLTspice("Version 4\nSHEET 1 0 0\nFLAG 0 0 a\nFLAG 9000000 9000000 a\nSYMBOL res -16 -16 R0\nSYMATTR InstName R1\n"

@@ -270,6 +270,21 @@ public:     // drawing functions
             return wxRect2DDouble(left, top, getRightmostGridNodePosition() - left, getBottommostGridNodePosition() - top);
         }
 
+    //! Returns the area in pixels around which the text is drawn.
+    virtual wxRect2DDouble getDrawnTextAnchor(unsigned int gridSpacing) const
+        {
+            const wxRect bb = getRealBoundingBox(gridSpacing);
+            return wxRect2DDouble(bb.x, bb.y, bb.width, bb.height);
+        }
+
+    //! Returns the areas (in grid units, relative to the first node) which can't be under a text.
+    virtual std::vector<wxRect2DDouble> getTextObstacles() const
+        {
+            wxRect2DDouble area = getTextAnchor();
+            area.Inset(area.m_width > 0 ? 0 : -0.25, area.m_height > 0 ? 0 : -0.25);
+            return { area };
+        }
+
     //! Returns the best place for the text, when there's nothing else around.
     virtual svTextPlacement getDefaultTextPlacement() const
         {
@@ -334,12 +349,11 @@ public:     // drawing functions
             const double textW = std::max(nameW, detailW);
             const double textH = nameH + lineGap + detailH;
 
-            const wxRect bb = getRealBoundingBox(gridSpacing);
             // Leave enough white space that ref/value text never visually
             // merges with a component lead or body at the normal 40 px grid.
             const double gap = gridSpacing / 5.0;
             const auto [x, top] = [&] {
-                const wxPoint2DDouble pt = placement.getPosition(wxRect2DDouble(bb.x, bb.y, bb.width, bb.height),
+                const wxPoint2DDouble pt = placement.getPosition(getDrawnTextAnchor(gridSpacing),
                                                                  textW, textH, gap, gridSpacing);
                 return std::pair(pt.m_x, pt.m_y);
             }();
@@ -1930,13 +1944,23 @@ class svBlock : public svBaseDevice
     //! The positions of the pins with SVR_0, computed when needed by getPins().
     mutable std::vector<wxPoint> m_pins;
 
+    //! True if it's drawn as a triangle; computed by getPins().
+    mutable bool m_opAmp = false;
+
+    //! The width of the body with SVR_0, including the pins; computed by getPins().
+    mutable int m_width = 0;
+
     const std::vector<wxPoint>& getPins() const;
 
-    //! Returns the width of the box, including the pins, with SVR_0.
+    //! Returns the width of the body, including the pins, with SVR_0.
     int getWidth() const;
 
-    //! Returns the body with the current rotation, relative to the zero-th node, in grid units.
-    wxRect2DDouble getBodyRect() const;
+    //! Returns the number of rows of the body with SVR_0.
+    int getRows() const;
+
+    //! Converts a position with SVR_0 to one with the current rotation, relative to the zero-th node.
+    wxRealPoint transform(double x, double y) const;
+    wxRect2DDouble transform(const wxRect2DDouble& rect) const;
 
     //! Returns the area with all the pins, relative to the zero-th node.
     struct Extents { int left, top, right, bottom; };
@@ -1985,8 +2009,17 @@ public:
     //! Returns the (eventually shortened) name of the given pin.
     wxString getPinName(size_t idx) const;
 
+    //! Returns true if this is an operational amplifier (or a comparator), according to the names of its pins.
+    bool isOpAmp() const;
+
+    //! Returns the body with the current rotation, relative to the zero-th node, in grid units.
+    wxRect2DDouble getBodyRect() const;
+
+    //! Returns the direction of the given pin with SVR_0.
+    wxPoint getPinDirection(unsigned int nodeIdx) const;
+
     //! Returns true if the given pin is on the right side with SVR_0.
-    bool isRightPin(unsigned int nodeIdx) const;
+    bool isRightPin(unsigned int nodeIdx) const { return getPinDirection(nodeIdx).x > 0; }
 
     wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override;
     wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const override;
@@ -1997,8 +2030,10 @@ public:
     int getRightmostGridNodePosition() const override { return getExtents().right; }
     int getBottommostGridNodePosition() const override { return getExtents().bottom; }
 
-    wxRect2DDouble getTextAnchor() const override { return getBodyRect(); }
-    svTextPlacement getDefaultTextPlacement() const override { return { svTextSide::Above, 0 }; }
+    wxRect2DDouble getTextAnchor() const override;
+    wxRect2DDouble getDrawnTextAnchor(unsigned int gridSpacing) const override;
+    std::vector<wxRect2DDouble> getTextObstacles() const override;
+    svTextPlacement getDefaultTextPlacement() const override;
     void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override;
     wxRect getRealBoundingBox(unsigned int gridSpacing) const override;
 };
