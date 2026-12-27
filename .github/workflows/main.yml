@@ -51,11 +51,14 @@ jobs:
       - name: build netlist-viewer
         run: cd NetlistViewer/build/macos && make
 
+      - name: run tests
+        run: cd NetlistViewer/build/macos && make test
+
       # save binary
       - name: save built binary
         uses: actions/upload-artifact@v7
         with:
-          name: NetlistViewer, macOS x86_64
+          name: NetlistViewer, macOS arm64
           path: NetlistViewer/build/macos/NetlistViewer
           if-no-files-found: error
 
@@ -83,8 +86,17 @@ jobs:
         run: vcpkg install
 
       # build
+      # NOTE: windows-latest provides VisualStudio 2026: use its toolset (v145), which is also the one used by vcpkg to
+      #       build the dependencies, rather than the VisualStudio 2022 one (v143) set in the project
       - name: Build netlist-viewer
-        run: msbuild NetlistViewer\build\win\netlist_viewer_vs2022.vcxproj -t:rebuild -property:Configuration=Release -property:Platform=x64
+        run: msbuild NetlistViewer\build\win\netlist_viewer_vs2022.vcxproj -t:rebuild -property:Configuration=Release -property:Platform=x64 -property:PlatformToolset=v145
+
+      # this also checks that all the required DLLs are next to the executable
+      - name: Check that the binary works
+        shell: bash
+        run: |
+          NetlistViewer/build/win/x64/Release/netlist_viewer.exe --input NetlistViewer/examples/THS4031.ckt --output smoke_test.png
+          test -s smoke_test.png
 
       # save the whole folder containing the binary and DLLs as workflow artifact
       - name: Save built binaries
