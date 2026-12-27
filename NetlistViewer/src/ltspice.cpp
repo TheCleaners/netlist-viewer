@@ -395,7 +395,8 @@ void Converter::addTransistor(const svTransistorDevice& dev, const wxString& val
 
 void Converter::addBlock(const svBlock& dev, const wxString& value)
 {
-    const wxString name = dev.getSPICEid() == 'X' ? value.BeforeFirst(' ') : wxString(dev.getSPICEid());
+    const wxString name = dev.isSubcircuit() ? value.BeforeFirst(' ') :
+                          dev.isOpAmp() ? wxString("opamp") : wxString(dev.getSPICEid());
     svBlock unrotated(dev);
     unrotated.setRotation(SVR_0);
 
@@ -485,7 +486,9 @@ void Converter::addDevice(const svBaseDevice& dev)
     case 'I': return addLibraryDevice(dev, CURRENT, value);
     case 'B': return addLibraryDevice(dev, value.Upper().StartsWith("I") ? B_CURRENT : B_VOLTAGE, value);
     case 'E': case 'F': case 'G': case 'H':
-        return addControlledSource(dev, value);
+        if (dev.getNodesCount() == 2)
+            return addControlledSource(dev, value);
+        break;      // an ideal operational amplifier
     }
 
     if (const auto* transistor = dynamic_cast<const svTransistorDevice*>(&dev))

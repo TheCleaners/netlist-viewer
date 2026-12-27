@@ -95,6 +95,7 @@ const BlockType* findBlockType(char id)
 {
     static const std::vector<BlockType> types =
     {
+        { 'E', "IDEAL OPERATIONAL AMPLIFIER", { "OUT", "V-" /* the reference of the output */, "IN+", "IN-" } },
         { 'O', "LOSSY TRANSMISSION LINE", { "1+", "1-", "2+", "2-" } },
         { 'S', "VOLTAGE-CONTROLLED SWITCH", { "+", "-", "c+", "c-" } },
         { 'T', "TRANSMISSION LINE", { "1+", "1-", "2+", "2-" } },
@@ -165,6 +166,29 @@ unsigned int svBlock::parseNodesCount(const wxArrayString& args) const
     return count >= 2 ? count - 1 : 0;
 }
 
+bool svBlock::isIdealOpAmp(const wxString& name, const wxArrayString& args)
+{
+    // the output, its reference, the inputs and the gain
+    constexpr double MIN_GAIN = 1000;
+    double gain = 0;
+    if (args.size() != 5 || svSource::isExpression(args[2]))
+        return false;
+    for (size_t i=0; i<4; i++)
+        if (args[i].find_first_of("(),={}") != wxString::npos)
+            return false;
+    if (name.Upper().Contains("OPAMP"))
+        return !args[4].Contains("=") && (!svString(args[4]).getValue(&gain) || gain > 0);
+    return svString(args[4]).getValue(&gain) && gain >= MIN_GAIN;
+}
+
+wxString svBlock::getDescription() const
+{
+    if (m_id != 'E')
+        return shortenText(m_text);
+    double gain = 0;
+    return "gain " + (svString(m_text).getValue(&gain) ? wxString(svString::formatValue(gain)) : shortenText(m_text));
+}
+
 bool svBlock::parseSPICEProperty(unsigned int j, const std::string& prop)
 {
     if (j == 0)
@@ -173,14 +197,14 @@ bool svBlock::parseSPICEProperty(unsigned int j, const std::string& prop)
         if (const BlockType* type = findBlockType(m_id))
             m_pinNames = type->pins;
     }
-    else if (isGeneric())
+    else if (!isSubcircuit())
         m_text += " " + prop;
     return true;
 }
 
 void svBlock::setSubcircuits(const svSubcircuitMap& subcircuits)
 {
-    if (isGeneric())
+    if (!isSubcircuit())
         return;
 
     const auto it = subcircuits.find(wxString(m_text).Upper().ToStdString());
@@ -249,7 +273,7 @@ const std::vector<wxPoint>& svBlock::getPins() const
     if (m_pins.size() == m_nodes.size())
         return m_pins;
 
-    if (const auto pins = isGeneric() ? std::nullopt : findOpAmpPins(m_pinNames); pins && pins->size() == m_nodes.size())
+    if (const auto pins = !isSubcircuit() && m_id != 'E' ? std::nullopt : findOpAmpPins(m_pinNames); pins && pins->size() == m_nodes.size())
     {
         m_pins = *pins;
         m_opAmp = true;

@@ -538,6 +538,12 @@ public:
 
     char getSPICEid() const override { return 0; }
     std::string getHumanReadableDesc() const override { return "EXTERNAL PIN"; }
+
+    //! The text is near the circle, never over the wire which begins on the other side.
+    wxRect2DDouble getTextAnchor() const override
+        { return rotateRect(wxRect2DDouble(-0.25, -0.75, 0.5, 0.75), m_rotation); }
+    svTextPlacement getDefaultTextPlacement() const override
+        { return { getRelativeGridNodeDirection(0u).x != 0 ? svTextSide::Above : svTextSide::Right, 0 }; }
     svBaseDevice* clone() const override { return new svExternalPin(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
@@ -1996,15 +2002,23 @@ public:
     bool parseSPICEProperty(unsigned int j, const std::string& prop) override;
     void setSubcircuits(const svSubcircuitMap& subcircuits) override;
 
-    wxString getDescription() const override { return shortenText(m_text); }
+    wxString getDescription() const override;
     char getSPICEid() const override { return m_id; }
     std::string getHumanReadableDesc() const override;
-    bool isGeneric() const override { return m_id != 'X'; }
+    bool isGeneric() const override { return !isSubcircuit() && !isOpAmp(); }
     svBaseDevice* clone() const override { return new svBlock(*this); }
 
     //! Returns the name of the subcircuit; it's empty for the other devices.
     std::string getSubcircuitName() const
-        { return isGeneric() ? "" : m_text; }
+        { return isSubcircuit() ? m_text : ""; }
+
+    bool isSubcircuit() const
+        { return m_id == 'X'; }
+
+    //! Returns true if a voltage-controlled voltage source is the model of an ideal operational
+    //! amplifier: in this case svBlock('E') should be used instead of svESource.
+    //! The arguments are those which follow the name in the netlist.
+    static bool isIdealOpAmp(const wxString& name, const wxArrayString& args);
 
     //! Returns the (eventually shortened) name of the given pin.
     wxString getPinName(size_t idx) const;

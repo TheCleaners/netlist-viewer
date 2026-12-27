@@ -34,7 +34,7 @@ LTspice schematics can also be opened, like the netlists: the devices keep their
 
 The symbols which are not available in LTspice, e.g. the ones of the subcircuits, are saved as `.asy` files next to the `.asc` one: keep them together.
 
-Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist. The operational amplifiers are drawn as triangles, if their pins have the usual names (e.g. `in+ in- vcc vee out`; the power supplies are optional).
+Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist. The operational amplifiers are drawn as triangles, if their pins have the usual names (e.g. `in+ in- vcc vee out`; the power supplies are optional). The voltage-controlled voltage sources (`E`) with a gain of at least 1000, or with `opamp` in their name, are drawn in the same way, because they are ideal amplifiers; the pin below the triangle is the reference of their output.
 The devices without a specific symbol, e.g. switches and transmission lines, are drawn as boxes too. The couplings between inductors (`K`) are not drawn.
 
 The automatic placement and the PNG export are based on the work of [Zeyad Abbas](https://github.com/ZeyadAbbas/netlist-viewer).

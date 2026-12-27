@@ -268,6 +268,47 @@ static void testBlocks()
         }
     }
 
+    // the sources with a high gain are ideal operational amplifiers
+    for (const auto& [line, opAmp] : { std::pair{"Eopamp out 0 a b 100000", true}, {"E1 out 0 a b 100k", true}, {"E1 out ref a b 1Meg", true},
+                                       {"Eopamp out 0 a b {gain}", true}, {"E1 out 0 a b 5", false}, {"E1 out 0 a b {gain}", false},
+                                       {"E1 out 0 a b -100k", false}, {"E1 out 0 POLY(1) a b 0 100k", false}, {"E1 out 0 (a,b) 100k", false},
+                                       {"Eopamp out 0 VALUE = {V(a,b)*100k}", false}, {"G1 out 0 a b 100k", false} })
+    {
+        CHECK(parse(line, ckt));
+        const auto* dev = ckt.getDevices().at(0);
+        const auto* block = dynamic_cast<const svBlock*>(dev);
+        CHECK((block && block->isOpAmp()) == opAmp && !dev->isGeneric());
+        CHECK(dev->getNodesCount() == (opAmp ? 4 : 2));
+        if (opAmp)
+            CHECK(block->getSubcircuitName().empty() && dev->getNode(2) == "a" && dev->getNode(3) == "b" &&
+                  dev->getRelativeGridNodeDirection(0u) == wxPoint(1,0));
+    }
+    CHECK(desc("Eopamp a 0 b c 100000") == "gain 100k");
+
+    // their nodes are renamed when a subcircuit is expanded
+    arr.clear();
+    CHECK(svParserSPICE().parse(arr, "X1 in out amp\n.subckt amp p q\nE1 q 0 p m 100k\nR1 q m 1k\nR2 m 0 1k\n.ends"));
+    const svCircuit flat = flattenCircuit(arr, 0);
+    const auto amplifier = std::ranges::find_if(flat.getDevices(), [](const auto* dev) { return dev->getSPICEid() == 'E'; });
+    CHECK(amplifier != flat.getDevices().end());
+    if (amplifier != flat.getDevices().end())
+        CHECK(((*amplifier)->getNodes() == std::vector<svNode>{ "out", "0", "in", "m_x1" }) && (*amplifier)->getParameters() == "100k");
+
+    // the names of the external pins are not over their wires
+    arr.clear();
+    CHECK(svParserSPICE().parse(arr, ".subckt amp in out\nR1 in m 1k\nQ1 out m 0 NPN\nR2 out m 1k\n.ends"));
+    arr.at(0).placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    for (size_t i=0; i<arr[0].getDevices().size(); i++)
+        if (const auto* pin = arr[0].getDevices()[i]; pin->getSPICEid() == 0)
+        {
+            wxRect2DDouble text = pin->getTextRect(arr[0].getTextPlacements().at(i));
+            text.Inset(0.02, 0.1);
+            for (const auto& net : arr[0].getRoutes())
+                for (const auto& [from, to] : net.edges)
+                    CHECK(std::max(from.x, to.x) <= text.GetLeft() || std::min(from.x, to.x) >= text.GetRight() ||
+                          std::max(from.y, to.y) <= text.GetTop() || std::min(from.y, to.y) >= text.GetBottom());
+        }
+
     // titles which could be confused with a device
     for (const char* title : { "Simple BJT amplifier with 2N2222 stage", "Half wave rectifier 1", "Full adder 4 bit version" })
     {

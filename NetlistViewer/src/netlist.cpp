@@ -957,6 +957,12 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
             return false;
         }
 
+        if (dev->getSPICEid() == 'E' && svBlock::isIdealOpAmp(comp_name, arr))
+        {
+            delete dev;
+            dev = new svBlock('E');
+        }
+
         addDevice(dev);     // takes the ownership of the pointer
         dev->setName(comp_name.substr(1).ToStdString());
 
@@ -2334,9 +2340,6 @@ void svCircuit::placeTexts() const
 
     for (size_t i=0; i<m_devices.size(); i++)
     {
-        if (m_devices[i]->getSPICEid() == 0)
-            continue;
-
         int best = getCost(i, m_textPlacements[i]);
         if (best == 0)
             continue;

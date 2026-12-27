@@ -240,8 +240,7 @@ void Router::addDevice(const svBaseDevice* dev)
     else
         blockEdge(first, pos + dev->getRelativeGridNodePosition(1u));
 
-    if (dev->getSPICEid() != 0)
-        addText(dev->getTextRect());
+    addText(dev->getTextRect());
 
     // the markers of ground and power supplies
     for (unsigned int i=0; i<dev->getNodesCount(); i++)

@@ -219,7 +219,8 @@ wxString Flattener::convertParameters(const svBaseDevice& device, Scope& scope)
     // the first properties of some devices are other nodes or devices
     wxArrayString tokens = wxStringTokenize(text, " ", wxTOKEN_STRTOK);
     size_t names = 0, first = 0;
-    const bool nodes = id == 'E' || id == 'G', devices = id == 'F' || id == 'H' || id == 'W';
+    // NOTE: the operational amplifiers have all their nodes in the usual list
+    const bool nodes = (id == 'E' || id == 'G') && device.getNodesCount() == 2, devices = id == 'F' || id == 'H' || id == 'W';
     if ((nodes || devices) && !tokens.empty())
     {
         if (!svSource::isExpression(tokens[0]))
