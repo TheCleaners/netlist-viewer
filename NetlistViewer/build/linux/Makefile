@@ -47,6 +47,7 @@ SPICE_VIEWER_OBJECTS =  \
 	$(COMPILER_PREFIX)/spice_viewer_eng.o \
 	$(COMPILER_PREFIX)/spice_viewer_netlist.o \
 	$(COMPILER_PREFIX)/spice_viewer_router.o \
+	$(COMPILER_PREFIX)/spice_viewer_flatten.o \
 	$(COMPILER_PREFIX)/spice_viewer_ltspice.o \
 	$(COMPILER_PREFIX)/spice_viewer_settings.o \
 	$(COMPILER_PREFIX)/spice_viewer_viewbuttons.o \
@@ -84,6 +85,9 @@ $(COMPILER_PREFIX)/spice_viewer_eng.o: ../../src/eng.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_netlist.o: ../../src/netlist.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
+
+$(COMPILER_PREFIX)/spice_viewer_flatten.o: ../../src/flatten.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_ltspice.o: ../../src/ltspice.cpp

@@ -35,6 +35,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "flatten.h"
 #include "ltspice.h"
 #include "settings.h"
 #include "viewbuttons.h"
@@ -88,6 +89,7 @@ struct svHeadlessOptions
     wxString inputPath;
     wxString outputPath;
     wxString circuit;       // the circuit to show; if empty, it's chosen automatically
+    bool flat = false;      // put the contents of the subcircuits in the same sheet
     bool showHelp = false;
 
     svHeadlessOptions() = default;
@@ -131,13 +133,14 @@ static void PrintCommandLineUsage(FILE* stream, const wxString& programName)
         wxT("Netlist Viewer\n")
         wxT("Usage:\n")
         wxT("  %s\n")
-        wxT("  %s --input <netlist> --output <image.png|schematic.asc> [--circuit <name>]\n")
+        wxT("  %s --input <netlist> --output <image.png|schematic.asc> [--circuit <name>] [--flat]\n")
         wxT("  %s --help\n")
         wxT("\n")
         wxT("Options:\n")
         wxT("  -i, --input <netlist>    SPICE/PSpice netlist to render.\n")
         wxT("  -o, --output <file>      PNG image or LTspice schematic (.asc) to create.\n")
         wxT("  -c, --circuit <name>     Circuit or subcircuit to show, if there's more than one.\n")
+        wxT("  -f, --flat               Put the contents of the subcircuits in the same sheet.\n")
         wxT("  -h, --help               Show this help.\n"),
         programName.c_str(), programName.c_str(), programName.c_str());
 }
@@ -182,6 +185,8 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
             }
             options->outputPath = argv[i];
         }
+        else if (arg == wxT("-f") || arg == wxT("--flat"))
+            options->flat = true;
         else if (arg == wxT("-c") || arg == wxT("--circuit"))
         {
             if (++i >= argc)
@@ -221,6 +226,7 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
 static bool ConvertNetlist(const wxString& inputPath,
                                const wxString& outputPath,
                                const wxString& circuitName,
+                               bool flat,
                                wxString* error)
 {
     wxFileName inputFile(inputPath);
@@ -260,7 +266,7 @@ static bool ConvertNetlist(const wxString& inputPath,
                   wxString(subcktArray[index].getName()), names);
     }
 
-    svCircuit& circuit = subcktArray[index];
+    svCircuit circuit = flat ? flattenCircuit(subcktArray, index) : subcktArray[index];
     warnAboutGenericDevices(circuit);
     if (circuit.getDevices().empty())
     {
@@ -268,7 +274,8 @@ static bool ConvertNetlist(const wxString& inputPath,
         return false;
     }
 
-    circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    if (!circuit.isPlaced())
+        circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
 
     if (wxFileName(outputPath).GetExt().CmpNoCase(wxT("asc")) == 0)
     {
@@ -442,8 +449,9 @@ public:
 
     void SetSettings(const svSettings& settings);
 
-    //! Shows/hides the buttons to go to the parent circuit and to the previous one.
-    void ShowNavigationButtons(bool up, bool back);
+    //! Shows/hides the buttons to go to the parent circuit, to the previous one and to put
+    //! everything in a single sheet.
+    void ShowNavigationButtons(bool up, bool back, bool flat);
 
     //! Shows the whole schematic; it's not enlarged if it's smaller than the window.
     void ResetView();
@@ -565,12 +573,17 @@ private:
 
     //! Shows the circuit of the given item of the hierarchy.
     void ShowCircuit(int item, bool addToHistory = true);
+    void DisplayCurrentCircuit();
+    void SaveCurrentCircuit();
+    bool IsFlat() const;            //!< Is the current circuit shown with the contents of its subcircuits?
 
     void Execute(svCommand command);
     void SetSettings(const svSettings& settings);
     void OnKey(wxKeyEvent& event);
 
     svCircuitArray m_circuits;
+    std::map<size_t, svCircuit> m_flatCircuits;     // those already shown in this way, by index
+    bool m_flat = false;
     std::vector<bool> m_placed;     // the circuits whose devices were already placed
     size_t m_firstMissing = 0;      // the first circuit which isn't defined
     std::vector<svHierarchyItem> m_hierarchy;
@@ -641,7 +654,8 @@ bool SpiceViewerApp::OnInit()
 
         wxString error;
         const bool rendered =
-            ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, headlessOptions.circuit, &error);
+            ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, headlessOptions.circuit,
+                           headlessOptions.flat, &error);
 
         if (!rendered)
         {
@@ -755,11 +769,11 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     // the keys are not shown here because they would become fixed: see OnKey()
     auto *viewMenu = new wxMenu;
     for (const svCommand command : { svCommand::ZoomIn, svCommand::ZoomOut, svCommand::ActualSize, svCommand::ResetView,
-                                     svCommand::Up, svCommand::Back, svCommand::ToggleGrid })
+                                     svCommand::Up, svCommand::Back, svCommand::ToggleFlat, svCommand::ToggleGrid })
     {
         const int id = SpiceViewer_FirstCommand + int(command);
-        const bool check = command == svCommand::ToggleGrid;
-        viewMenu->Append(id, check ? "Show the grid" : getCommandInfo(command).description, "",
+        const bool check = command == svCommand::ToggleGrid || command == svCommand::ToggleFlat;
+        viewMenu->Append(id, command == svCommand::ToggleGrid ? "Show the grid" : getCommandInfo(command).description, "",
                          check ? wxITEM_CHECK : wxITEM_NORMAL);
         Bind(wxEVT_MENU, [this, command](wxCommandEvent&) { Execute(command); }, id);
     }
@@ -867,6 +881,13 @@ void SpiceViewerFrame::Execute(svCommand command)
         settings.showGrid = !settings.showGrid;
         return SetSettings(settings);
     }
+    case svCommand::ToggleFlat:
+        SaveCurrentCircuit();
+        m_flat = !m_flat;
+        GetMenuBar()->Check(SpiceViewer_FirstCommand + int(command), m_flat);
+        if (m_current != wxNOT_FOUND)
+            DisplayCurrentCircuit();
+        return;
     case svCommand::Up:
         if (m_current != wxNOT_FOUND && m_hierarchy[m_current].parent != wxNOT_FOUND)
             ShowCircuit(m_hierarchy[m_current].parent);
@@ -971,6 +992,7 @@ void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, 
     m_firstMissing = circuits.size() - missing;
     m_hierarchy = buildHierarchy(circuits);
     m_history.clear();
+    m_flatCircuits.clear();
     m_current = wxNOT_FOUND;
 
     // each item follows its parent
@@ -998,12 +1020,36 @@ void SpiceViewerFrame::ShowCircuit(int item, bool addToHistory)
 
     if (m_current != wxNOT_FOUND)
     {
-        // the user may have moved some devices
-        m_circuits[m_hierarchy[m_current].circuit] = m_canvas->GetCircuit();
+        SaveCurrentCircuit();
         if (addToHistory)
             m_history.push_back(m_current);
     }
     m_current = item;
+    m_tree->SelectItem(m_treeItems[item]);      // NOTE: calls this function again
+    DisplayCurrentCircuit();
+}
+
+bool SpiceViewerFrame::IsFlat() const
+{
+    // the circuits without subcircuits are always the same
+    return m_flat && std::ranges::any_of(m_hierarchy, [this](const svHierarchyItem& item) {
+        return item.parent == m_current;
+    });
+}
+
+void SpiceViewerFrame::SaveCurrentCircuit()
+{
+    if (m_current == wxNOT_FOUND)
+        return;
+
+    // the user may have moved some devices
+    const size_t idx = m_hierarchy[m_current].circuit;
+    (IsFlat() ? m_flatCircuits[idx] : m_circuits[idx]) = m_canvas->GetCircuit();
+}
+
+void SpiceViewerFrame::DisplayCurrentCircuit()
+{
+    const int item = m_current;
 
     // there can be a lot of subcircuits: place their devices only when needed
     const size_t idx = m_hierarchy[item].circuit;
@@ -1015,16 +1061,22 @@ void SpiceViewerFrame::ShowCircuit(int item, bool addToHistory)
         warnAboutGenericDevices(circuit);
     }
 
-    m_canvas->SetCircuit(circuit);
-    m_canvas->ShowNavigationButtons(m_hierarchy[item].parent != wxNOT_FOUND, !m_history.empty());
-    m_tree->SelectItem(m_treeItems[item]);      // NOTE: calls this function again
+    const bool flat = IsFlat();
+    if (flat && !m_flatCircuits.contains(idx))
+    {
+        const wxBusyCursor wait;
+        m_flatCircuits[idx] = flattenCircuit(m_circuits, idx);
+    }
+
+    m_canvas->SetCircuit(flat ? m_flatCircuits[idx] : circuit);
+    m_canvas->ShowNavigationButtons(m_hierarchy[item].parent != wxNOT_FOUND, !m_history.empty(), m_hierarchy.size() > 1);
     SetTitle(wxString::Format("Netlist Viewer [%s]", circuit.getName()));
 
     // show where we are, e.g. "amplifier > X1: OPAMP"
     wxString path;
     for (int i=item; i != wxNOT_FOUND; i=m_hierarchy[i].parent)
         path = m_tree->GetItemText(m_treeItems[i]) + (path.empty() ? "" : " > ") + path;
-    SetStatusText(path);
+    SetStatusText(path + (flat ? " (with the contents of its subcircuits)" : ""));
 }
 
 void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
@@ -1150,7 +1202,7 @@ SpiceViewerCanvas::SpiceViewerCanvas(wxFrame *parent, const svSettings& settings
 
     SetCursor(wxCURSOR_CROSS);
     SetBackgroundStyle(wxBG_STYLE_PAINT);
-    ShowNavigationButtons(false, false);
+    ShowNavigationButtons(false, false, false);
 
     Bind(wxEVT_PAINT, &SpiceViewerCanvas::OnPaint, this);
     Bind(wxEVT_SIZE, &SpiceViewerCanvas::OnSize, this);
@@ -1174,10 +1226,12 @@ void SpiceViewerCanvas::SetSettings(const svSettings& settings)
     Refresh();
 }
 
-void SpiceViewerCanvas::ShowNavigationButtons(bool up, bool back)
+void SpiceViewerCanvas::ShowNavigationButtons(bool up, bool back, bool flat)
 {
     std::vector<svCommand> commands = { svCommand::ZoomIn, svCommand::ZoomOut, svCommand::ResetView,
                                         svCommand::ToggleGrid, svCommand::Preferences };
+    if (flat)
+        commands.insert(commands.begin(), svCommand::ToggleFlat);
     if (back)
         commands.insert(commands.begin(), svCommand::Back);
     if (up)
@@ -1225,7 +1279,9 @@ void SpiceViewerCanvas::ResetView()
 
     wxRect2DDouble area = m_ckt.getDrawnArea();
     area.Inset(-1, -1);
-    const wxSize size = GetClientSize();
+    wxSize size = GetClientSize();
+    if (m_settings.buttons != svButtonsMode::Never)
+        size.x = std::max(1, size.x - 3*FromDIP(32)/2);     // don't put anything under the buttons
     SetZoom(std::min({ (double)DEFAULT_GRID_SIZE, std::floor(size.x/area.m_width), std::floor(size.y/area.m_height) }));
     m_offset = wxPoint(wxRound((size.x - area.m_width*m_gridSize)/2 - area.m_x*m_gridSize),
                        wxRound((size.y - area.m_height*m_gridSize)/2 - area.m_y*m_gridSize));

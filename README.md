@@ -20,6 +20,7 @@ NetlistViewer --input circuit.cir --output circuit.png
 ```
 
 * Browse the subcircuits: choose one from the tree on the left, or double click its box in the schematic; the buttons over the schematic go up to the parent circuit or back to the previous one. The subcircuits which are not defined in the netlist show only their pins. From the command line, use `--circuit <name>`.
+* Put the contents of all the subcircuits in one sheet, connected together (`View -> Everything in one sheet`, or `--flat`).
 * Export the schematic to LTspice (`File -> Export to LTspice...`), with the original values, models and analyses. From the command line, use an output file with the `.asc` extension:
 
 ```

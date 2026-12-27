@@ -170,6 +170,25 @@ public:
 // svCircuit
 // ----------------------------------------------------------------------------
 
+//! The devices of a subcircuit whose contents were moved in another circuit.
+//! They are drawn inside a frame.
+struct svDeviceGroup
+{
+    std::string name;
+    std::vector<size_t> devices;        //!< The indexes of the devices.
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+        { ar & name; ar & devices; }
+};
+
+//! The parts of the .SUBCKT block which don't describe devices.
+struct svSubcircuitDefinition
+{
+    std::string parameters;                 //!< The default values, e.g. "a=1 b=2".
+    std::vector<std::string> directives;
+};
+
 //! A generic electrical network.
 //! In SPICE terms, this class represents a subcircuit.
 class svCircuit
@@ -191,6 +210,12 @@ class svCircuit
 
     //! The statements of the netlist which do not describe devices, e.g. the models.
     std::vector<std::string> m_directives;
+
+    //! The groups of devices with a frame.
+    std::vector<svDeviceGroup> m_groups;
+
+    //! The definition of this subcircuit; it's not saved in the NVS files, which contain a single circuit.
+    svSubcircuitDefinition m_definition;
 
     //! The wires computed by the last call to getRoutes() and the position of the
     //! devices at that time.
@@ -226,6 +251,8 @@ private:     // serialization functions
         // NOTE: nothing can be read after the devices: they are deleted by Boost if it fails
         if (version >= 1)
             ar & m_directives;
+        if (version >= 2)
+            ar & m_groups;
 
         try {
             ar & m_devices;
@@ -286,6 +313,19 @@ public:     // node & device management functions
     const std::vector<std::string>& getDirectives() const
         { return m_directives; }
 
+    void setGroups(const std::vector<svDeviceGroup>& groups)
+        { m_groups = groups; }
+    const std::vector<svDeviceGroup>& getGroups() const
+        { return m_groups; }
+
+    //! Returns the area (in grid units) of the frame around the given devices.
+    wxRect2DDouble getGroupArea(const svDeviceGroup& group) const;
+
+    void setDefinition(const svSubcircuitDefinition& definition)
+        { m_definition = definition; }
+    const svSubcircuitDefinition& getDefinition() const
+        { return m_definition; }
+
 public:     // misc functions
 
     void setName(const std::string& name)
@@ -299,6 +339,10 @@ public:     // misc functions
     //! Updates the devices' positions (in the virtual grid) using the 
     //! specified algorithm. Returns the bounding box of the circuit.
     const wxRect& placeDevices(svPlaceAlgorithm ag);
+
+    //! Returns true if the devices already have a position.
+    bool isPlaced() const
+        { return m_bb != wxRect(0, 0, 0, 0); }
 
     //! Returns the wires which connect the devices in their current position.
     const std::vector<svNetRoute>& getRoutes() const;
@@ -351,7 +395,7 @@ public:     // parser functions
 
 
 
-BOOST_CLASS_VERSION(svCircuit, 1)
+BOOST_CLASS_VERSION(svCircuit, 2)
 
 // ----------------------------------------------------------------------------
 // svParserSPICE
@@ -373,6 +417,9 @@ public:
     bool parse(svCircuitArray& ret, const wxString& netlist, const wxString& name = "netlist");
 };
 
+
+//! Returns the types of the models defined by the given statements.
+svModelMap getModels(const std::vector<std::string>& directives);
 
 //! Returns the index of the subcircuit with the given name, or wxNOT_FOUND.
 int findCircuit(const svCircuitArray& circuits, const wxString& name);

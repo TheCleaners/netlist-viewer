@@ -514,6 +514,15 @@ std::expected<svLTspiceSchematic, wxString> Converter::run()
             line.Replace("\\", "/");        // a backslash begins an escape sequence
         directives += (directives.empty() ? "" : "\\n") + line;
     }
+    // the frames of the subcircuits
+    for (const auto& group : m_ckt.getGroups())
+    {
+        const wxRect2DDouble area = m_ckt.getGroupArea(group);
+        const int x1 = wxRound(area.GetLeft()*UNIT/16)*16, y1 = wxRound(area.GetTop()*UNIT/16)*16,
+                  x2 = wxRound(area.GetRight()*UNIT/16)*16, y2 = wxRound(area.GetBottom()*UNIT/16)*16;
+        asc += wxString::Format("TEXT %d %d Left 2 ;%s\nRECTANGLE Normal %d %d %d %d 2\n",
+                                x1, y1 - 16, group.name, x1, y1, x2, y2);
+    }
     if (!directives.empty())
         asc += wxString::Format("TEXT %d %d Left 2 !%s\n", left, bottom + UNIT, directives);
 

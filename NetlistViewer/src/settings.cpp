@@ -26,6 +26,7 @@ constexpr std::array<svCommandInfo, SV_COMMAND_COUNT> COMMANDS =
     { "PanUp",       "Move up",                 "Up" },
     { "PanDown",     "Move down",               "Down" },
     { "ToggleGrid",  "Show/hide the grid",      "G" },
+    { "ToggleFlat",  "Everything in one sheet", "F" },
     { "Up",          "Up to the parent circuit", "Backspace" },
     { "Back",        "Back to the previous circuit", "Alt+Left" },
     { "OpenNetlist", "Open a netlist",          "Ctrl+O" },

@@ -1398,6 +1398,7 @@ public:
         s_pathVoltageSigns.UnRef();
     }
 
+public:
     //! Returns true if the given property is the beginning of the definition of a
     //! controlled source which is not linear, e.g. "VALUE={...}" or "POLY(2)".
     static bool isExpression(const wxString& prop)

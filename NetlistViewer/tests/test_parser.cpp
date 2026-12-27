@@ -23,6 +23,7 @@
 #include "netlist.h"
 #include "devices.h"
 #include "router.h"
+#include "flatten.h"
 #include "ltspice.h"
 #include "settings.h"
 #include "viewbuttons.h"
@@ -725,6 +726,71 @@ static void testLTspice()
     wxFileName::Rmdir(folder);
 }
 
+static void testFlatten()
+{
+    svCircuitArray arr;
+    const auto flatten = [&](const char* netlist) {
+        arr.clear();
+        CHECK(svParserSPICE().parse(arr, netlist));
+        const svCircuit flat = flattenCircuit(arr, 0);
+        CHECK(checkLayout(flat).empty());
+        CHECK(checkLTspice(flat).empty());
+        std::string ret;
+        for (const auto* device : flat.getDevices())
+        {
+            ret += device->getReference().ToStdString();
+            for (const auto& node : device->getNodes())
+                ret += " " + node;
+            ret += (device->getParameters().empty() ? "" : " ") + device->getParameters() + "|";
+        }
+        for (const auto& directive : flat.getDirectives())
+            ret += directive + "|";
+        return ret;
+    };
+
+    // nested instances, with names which would be in conflict
+    CHECK(flatten("t\nV1 in 0 1\nR1_x1 in m_x1 9\nX1 in out amp\n.subckt amp a b\nR1 a m 1\nX2 m b buf\n.ends\n"
+                  ".subckt buf p q\nR1 p q 2\nC1 q 0 3\n.ends\n.end") ==
+          "V1 in 0 1|R1_x1 in m_x1 9|R1_x1_ in m_x1_ 1|R1_x2_x1 m_x1_ out 2|C1_x2_x1 out 0 3|");
+    CHECK(flattenCircuit(arr, 0).getGroups().size() == 2);
+    CHECK(flattenCircuit(arr, 0).getGroups()[0].devices.size() == 3);
+
+    // the names inside the values
+    CHECK(flatten("t\nX1 a s\n.global vg\n.subckt s a\nE1 a 0 m 0 2\nE2 m 0 POLY(2) (a,0) m vg 0 1\nF1 a 0 V1 3\nV1 m vg 0\n"
+                  "B1 a 0 V=V(a,m)*I(V1)+V(m)\nM1 a m 0 vb NM\nG1 a 0 VALUE={V(m)}\nL1 a 0 1\nL2 m 0 1\nK1 L1 L2 0.9\n.ends\n.end") ==
+          "E1_x1 a 0 m_x1 0 2|E2_x1 m_x1 0 POLY(2) (a,0) m_x1 vg 0 1|F1_x1 a 0 V1_x1 3|V1_x1 m_x1 vg 0|"
+          "B1_x1 a 0 V=V(a,m_x1)*I(V1_x1)+V(m_x1)|M1_x1 a m_x1 0 vb_x1 NM|G1_x1 a 0 VALUE={V(m_x1)}|L1_x1 a 0 1|"
+          "L2_x1 m_x1 0 1|.global vg|K1_x1 L1_x1 L2_x1 0.9|");
+
+    // the parameters
+    CHECK(flatten("t\nX1 a s r=5k\nX2 a s PARAMS: g={k+1}\n.param k=3\n.subckt s a PARAMS: r=1k g=2\n.param d={2*g}\n"
+                  "R1 a 0 {r}\nR2 a 0 {r*d}\nE1 a 0 a 0 g\n.ends\n.end") ==
+          "R1_x1 a 0 5k|R2_x1 a 0 {5k*(2*2)}|E1_x1 a 0 a 0 2|R1_x2 a 0 1k|R2_x2 a 0 {1k*(2*(k+1))}|E1_x2 a 0 a 0 {k+1}|.param k=3|");
+
+    // two different models with the same name
+    CHECK(flatten("t\nD1 a 0 DX\nX1 a s\nX2 a u\n.model DX D(Is=1)\n.subckt s a\nD1 a 0 DX\n.model DX D(Is=2)\n.ends\n"
+                  ".subckt u a\nD1 a 0 DX\n.ends\n.end") ==
+          "D1 a 0 DX|D1_x1 a 0 DX_x1|D1_x2 a 0 DX|.model DX D(Is=1)|.model DX_x1 D(Is=2)|");
+
+    // these ones cannot be expanded
+    CHECK(flatten("t\nX1 a b foo g=1\nR1 a b 1\n.end") == "X1 a b foo g=1|R1 a b 1|");
+    CHECK(flatten("t\nX1 a s\n.subckt s a\nR1 a 0 1\nX2 a s\n.ends\n.end") == "R1_x1 a 0 1|X2_x1 a s|");
+    CHECK(flatten("t\nX1 a b s\n.subckt s a\nR1 a 0 1\n.ends\n.end") == "X1 a b s|");
+
+    // the external pins of the first circuit are still there
+    CHECK(flatten(".subckt s a b\nX1 a b u\n.ends\n.subckt u c d\nR1 c d 1\n.ends") == "R1_x1 a b 1|a a|b b|");
+
+    // the devices of each group must be inside its frame and the frames must not overlap
+    const svCircuitArray copy(arr);
+    flatten("t\nV1 a 0 1\nX1 a b s\nX2 b c s\nX3 c d s\nX4 d 0 s\n.subckt s a b\nR1 a m 1\nR2 m b 1\nC1 m 0 1\n.ends\n.end");
+    const svCircuit flat = flattenCircuit(arr, 0);
+    const auto& groups = flat.getGroups();
+    CHECK(groups.size() == 4);
+    for (size_t i=0; i<groups.size(); i++)
+        for (size_t j=i+1; j<groups.size(); j++)
+            CHECK(!flat.getGroupArea(groups[i]).Intersects(flat.getGroupArea(groups[j])));
+}
+
 static void testSettings()
 {
     for (const char* text : { "+", "-", "A", "Ctrl+,", "Ctrl+Shift+Alt+Home", "F12", "Ctrl++", "Space", "Alt+Left" })
@@ -856,6 +922,12 @@ static void testFiles(const wxString& root)
 
         for (auto& circuit : arr)
             testLayout(file, circuit);
+        if (arr.size() > 1)
+        {
+            const svCircuit flat = flattenCircuit(arr, 0);
+            CHECK(flat.getGroups().size() > 0);
+            CHECK(checkLayout(flat).empty() && checkLTspice(flat).empty());
+        }
         if (const size_t crossed = countCrossedLabels(arr[0]); crossed > maxCrossedLabels)
         {
             g_failures++;
@@ -884,6 +956,7 @@ int main(int argc, char** argv)
     testNVS();
     testLTspice();
     testSettings();
+    testFlatten();
     testFiles(argv[1]);
     svDeviceFactory::unregisterAllDevices();
 

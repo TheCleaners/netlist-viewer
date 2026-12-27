@@ -229,6 +229,14 @@ static svSubcircuitMap parseSubcircuits(const wxArrayString& lines)
 static bool isDirective(const wxString& line)
     { return line.StartsWith(".") || line.Upper().StartsWith("K"); }
 
+svModelMap getModels(const std::vector<std::string>& directives)
+{
+    wxArrayString lines;
+    for (const auto& directive : directives)
+        lines.push_back(directive);
+    return parseModels(lines);
+}
+
 int findCircuit(const svCircuitArray& circuits, const wxString& name)
 {
     const auto it = std::ranges::find_if(circuits, [&](const svCircuit& circuit) {
@@ -517,10 +525,18 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         sub.setModels(models);
         sub.setSubcircuits(subcircuits);
 
-        std::vector<std::string> subDirectives(directives);
+        svSubcircuitDefinition definition;
         for (size_t j=subcktStart[i]+1; j<subcktEnd[i]; j++)
             if (isDirective(toparse[j]))
-                subDirectives.push_back(toparse[j].ToStdString());
+                definition.directives.push_back(toparse[j].ToStdString());
+        const wxArrayString tokens = wxStringTokenize(toparse[subcktStart[i]], " ", wxTOKEN_STRTOK);
+        for (size_t j=args.size()+1; j<tokens.size(); j++)
+            if (tokens[j].Upper() != "PARAMS:")
+                definition.parameters += (definition.parameters.empty() ? "" : " ") + tokens[j].ToStdString();
+        sub.setDefinition(definition);
+
+        std::vector<std::string> subDirectives(directives);
+        subDirectives.insert(subDirectives.end(), definition.directives.begin(), definition.directives.end());
         sub.setDirectives(subDirectives);
         if (!args.empty())
             sub.setName(args[0]);
@@ -976,6 +992,8 @@ void svCircuit::checkLoadedDevices()
     bool ok = unique.size() == m_devices.size() && !unique.contains(nullptr);
     for (size_t i=0; i<m_devices.size() && ok; i++)
         ok = m_devices[i]->getNodes().size() == m_devices[i]->getNodesCount();
+    for (const auto& group : m_groups)
+        ok = ok && std::ranges::all_of(group.devices, [this](size_t idx) { return idx < m_devices.size(); });
 
     if (!ok)
     {
@@ -1809,6 +1827,24 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
     // the areas where the names of the nets cannot be written
     std::vector<wxRect2DDouble> obstacles;
 
+    // draw the frames of the groups
+    gc->SetTransform(gc->CreateMatrix());
+    gc->SetBrush(*wxTRANSPARENT_BRUSH);
+    const wxColour frameColour(110, 130, 170);
+    for (const auto& group : m_groups)
+    {
+        const wxRect2DDouble area = getGroupArea(group);
+        gc->SetPen(wxPen(frameColour, 1, wxPENSTYLE_SHORT_DASH));
+        gc->DrawRectangle(area.m_x*gridSize, area.m_y*gridSize, area.m_width*gridSize, area.m_height*gridSize);
+
+        gc->SetFont(getSchematicFont(gridSize), frameColour);
+        wxDouble w = 0, h = 0;
+        gc->GetTextExtent(group.name, &w, &h);
+        const wxRect2DDouble text(std::round(area.m_x*gridSize), std::round(area.m_y*gridSize - h - 2), w, h);
+        gc->DrawText(group.name, text.m_x, text.m_y);
+        obstacles.push_back(text);
+    }
+
     // draw all the devices
     wxPen normal(*wxBLACK, 2),
           selected(*wxRED, 2);
@@ -1886,6 +1922,43 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
         drawNetName(gc, net, gridSize, obstacles);
 }
 
+//! Adds to the given area the one of a device with its text and its markers.
+static void includeDevice(wxRect2DDouble& area, const svBaseDevice* device)
+{
+    // there can be a marker near each pin, with the symbol of the ground or a name
+    const wxPoint pos = device->getGridPosition();
+    for (unsigned int i=0; i<device->getNodesCount(); i++)
+    {
+        const svNode& node = device->getNode(i);
+        const int length = node == svGroundNode || isPowerNode(node) ? 2 : 1;
+        const wxPoint pt = pos + device->getRelativeGridNodePosition(i) + device->getRelativeGridNodeDirection(i)*length;
+        area.Union(wxPoint2DDouble(pt.x, pt.y));
+    }
+    area.Union(wxPoint2DDouble(pos.x + device->getLeftmostGridNodePosition(), pos.y + device->getTopmostGridNodePosition()));
+    area.Union(wxPoint2DDouble(pos.x + device->getRightmostGridNodePosition(), pos.y + device->getBottommostGridNodePosition()));
+    area.Union(device->getTextRect());
+}
+
+wxRect2DDouble svCircuit::getGroupArea(const svDeviceGroup& group) const
+{
+    if (group.devices.empty())
+        return wxRect2DDouble();
+
+    const wxPoint first = m_devices[group.devices[0]]->getGridPosition();
+    wxRect2DDouble ret(first.x, first.y, 0, 0);
+    for (size_t idx : group.devices)
+        includeDevice(ret, m_devices[idx]);
+
+    // leave some space around the frames of the inner groups, which have a subset of these devices
+    double margin = 0.5;
+    for (const auto& other : m_groups)
+        if (&other > &group && other.devices.size() <= group.devices.size() && !other.devices.empty() &&
+            other.devices.front() >= group.devices.front() && other.devices.back() <= group.devices.back())
+            margin = std::min(margin + 0.3, 1.1);
+    ret.Inset(-margin, -margin);
+    return ret;
+}
+
 wxRect2DDouble svCircuit::getDrawnArea() const
 {
     if (m_devices.empty())
@@ -1894,20 +1967,9 @@ wxRect2DDouble svCircuit::getDrawnArea() const
     const wxPoint first = m_devices[0]->getGridPosition();
     wxRect2DDouble ret(first.x, first.y, 0, 0);
     for (const auto* device : m_devices)
-    {
-        // there can be a marker near each pin, with the symbol of the ground or a name
-        const wxPoint pos = device->getGridPosition();
-        for (unsigned int i=0; i<device->getNodesCount(); i++)
-        {
-            const svNode& node = device->getNode(i);
-            const int length = node == svGroundNode || isPowerNode(node) ? 2 : 1;
-            const wxPoint pt = pos + device->getRelativeGridNodePosition(i) + device->getRelativeGridNodeDirection(i)*length;
-            ret.Union(wxPoint2DDouble(pt.x, pt.y));
-        }
-        ret.Union(wxPoint2DDouble(pos.x + device->getLeftmostGridNodePosition(), pos.y + device->getTopmostGridNodePosition()));
-        ret.Union(wxPoint2DDouble(pos.x + device->getRightmostGridNodePosition(), pos.y + device->getBottommostGridNodePosition()));
-        ret.Union(device->getTextRect());
-    }
+        includeDevice(ret, device);
+    for (const auto& group : m_groups)
+        ret.Union(getGroupArea(group));
     for (const auto& net : getRoutes())
         for (const auto& [from, to] : net.edges)
         {
@@ -1938,6 +2000,8 @@ void svCircuit::assign(const svCircuit& tocopy)
     m_nodes = tocopy.m_nodes;
     m_bb = tocopy.m_bb;
     m_directives = tocopy.m_directives;
+    m_groups = tocopy.m_groups;
+    m_definition = tocopy.m_definition;
     for (auto device : tocopy.m_devices)
         m_devices.push_back(device->clone());
 }
@@ -1950,6 +2014,8 @@ void svCircuit::release()
     m_name.clear();
     m_nodes.clear();
     m_directives.clear();
+    m_groups.clear();
+    m_definition = {};
     m_bb = wxRect(0, 0, 0, 0);
     m_routes.clear();
     m_routedPositions.clear();

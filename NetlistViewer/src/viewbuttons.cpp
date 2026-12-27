@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <utility>
 
 #include "viewbuttons.h"
 
@@ -38,6 +39,12 @@ void drawIcon(wxGraphicsContext* gc, svCommand command, double x, double y, doub
                 line(sx, sy, sx*0.35, sy);
                 line(sx, sy, sx, sy*0.35);
             }
+        break;
+
+    case svCommand::ToggleFlat:         // some boxes connected in the same sheet
+        for (const auto& [left, top] : { std::pair(-1.0, -1.0), std::pair(0.2, -1.0), std::pair(-0.4, 0.2) })
+            gc->DrawRectangle(x + left*r, y + top*r, 0.8*r, 0.8*r);
+        line(-0.2, -0.6, 0.2, -0.6);
         break;
 
     case svCommand::ToggleGrid:
