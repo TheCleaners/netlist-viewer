@@ -163,6 +163,7 @@ static void testDevices()
     CHECK(!parse("R1 a", ckt));
     CHECK(!parse("C1 a b 1p IC=foo", ckt));
     CHECK(!svParserSPICE().parse(arr, "+ foo"));
+    CHECK(!svParserSPICE().parse(arr, wxString::FromUTF8("R1 a b 1k\n\xE2\x89\xA5 a b 1k\n")));
     CHECK(!svParserSPICE().parse(arr, ".SUBCKT x a b\nR1 a b 1k"));
 }
 

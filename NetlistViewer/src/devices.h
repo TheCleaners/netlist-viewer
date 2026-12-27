@@ -2061,7 +2061,7 @@ public:
 
     //! Returns a device with an identifier matching the given character.
     //! Note that the ownership of the pointer is transferred to the caller.
-    static svBaseDevice* getDeviceMatchingIdentifier(char dev);
+    static svBaseDevice* getDeviceMatchingIdentifier(wxUniChar dev);
 
     static void registerAllDevices();
 

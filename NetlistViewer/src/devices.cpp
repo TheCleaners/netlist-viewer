@@ -501,12 +501,12 @@ void svDeviceFactory::unregisterAllDevices()
     s_registered.clear();
 }
 
-svBaseDevice* svDeviceFactory::getDeviceMatchingIdentifier(char dev)
+svBaseDevice* svDeviceFactory::getDeviceMatchingIdentifier(wxUniChar dev)
 {
     // IMPORTANT: never return a pointer to our internal database;
     //            always return only clones
     for (auto& i : s_registered)
-        if (i->getSPICEid() == dev)
+        if (dev.IsAscii() && i->getSPICEid() == char(dev))
             return i->clone();
     return nullptr;
 }
