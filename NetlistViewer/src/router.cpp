@@ -153,10 +153,10 @@ public:
 Router::Router(const svBaseDeviceArray& devices, const svNetRouteArray& nets)
 {
     wxPoint tl(INT_MAX, INT_MAX), br(INT_MIN, INT_MIN);
-    for (size_t i=0; i<devices.size(); i++)
-        for (unsigned int j=0; j<devices[i]->getNodesCount(); j++)
+    for (auto device : devices)
+        for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
-            const wxPoint pt = devices[i]->getGridPosition() + devices[i]->getRelativeGridNodePosition(j);
+            const wxPoint pt = device->getGridPosition() + device->getRelativeGridNodePosition(j);
             tl = wxPoint(std::min(tl.x, pt.x), std::min(tl.y, pt.y));
             br = wxPoint(std::max(br.x, pt.x), std::max(br.y, pt.y));
         }
@@ -179,8 +179,8 @@ Router::Router(const svBaseDeviceArray& devices, const svNetRouteArray& nets)
             addCost(t.pos + t.direction, COST_NEAR_PIN);
         }
 
-    for (size_t i=0; i<devices.size(); i++)
-        addDevice(devices[i]);
+    for (auto device : devices)
+        addDevice(device);
 }
 
 void Router::addDevice(const svBaseDevice* dev)
@@ -235,16 +235,16 @@ void Router::addDevice(const svBaseDevice* dev)
 bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets)
 {
     // a state is composed by a point and by the direction used to reach it
-    typedef std::pair<int, int> QueueItem;      // cost, state
+    using QueueItem = std::pair<int, int>;      // cost, state
     std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem> > queue;
     std::vector<int> cost(m_width*m_height*5, INT_MAX);
     std::vector<int> parent(cost.size(), wxNOT_FOUND);
 
-    for (std::set<int>::const_iterator i=tree.begin(); i != tree.end(); i++)
-        if (!hasOtherWires(*i, net))       // a junction over a crossing would connect the two nets
+    for (int i : tree)
+        if (!hasOtherWires(i, net))       // a junction over a crossing would connect the two nets
         {
-            cost[*i*5 + NO_DIRECTION] = 0;
-            queue.push(QueueItem(0, *i*5 + NO_DIRECTION));
+            cost[i*5 + NO_DIRECTION] = 0;
+            queue.emplace(0, i*5 + NO_DIRECTION);
         }
 
     int found = wxNOT_FOUND;
@@ -256,14 +256,14 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
         const int state = item.second, pt = state/5, dir = state%5;
         if (item.first > cost[state])
             continue;       // a better path to this state was already found
-        if (targets.count(pt))
+        if (targets.contains(pt))
         {
             found = state;
             break;
         }
 
         const bool crossing = hasOtherWires(pt, net);
-        const std::map<int,int>::const_iterator exit = m_exits.find(pt);
+        const auto exit = m_exits.find(pt);
         for (int d=0; d<4; d++)
         {
             if (dir != NO_DIRECTION && (d == (dir+2)%4 || (crossing && d != dir)))
@@ -291,7 +291,7 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
             if (exit != m_exits.end() && exit->second != d)
                 c += COST_WRONG_EXIT;
 
-            const std::map<int,int>::const_iterator nextExit = m_exits.find(next);
+            const auto nextExit = m_exits.find(next);
             if (nextExit != m_exits.end() && m_pointOwner[next] == net)
             {
                 if (nextExit->second != (d+2)%4)
@@ -305,7 +305,7 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
             {
                 cost[nextState] = c;
                 parent[nextState] = state;
-                queue.push(QueueItem(c, nextState));
+                queue.emplace(c, nextState);
             }
         }
     }
@@ -327,39 +327,39 @@ int Router::route(const std::vector<int>& order, svNetRouteArray& nets)
 {
     int failed = wxNOT_FOUND;
     m_wires.assign(m_edgeBlocked.size(), FREE);
-    for (size_t i=0; i<order.size(); i++)
+    for (int i : order)
     {
-        svNetRoute& net = nets[order[i]];
+        svNetRoute& net = nets[i];
         net.edges.clear();
         net.unrouted.clear();
 
         std::set<int> tree, targets;
-        for (size_t j=0; j<net.terminals.size(); j++)
-            targets.insert(index(net.terminals[j].pos));
+        for (auto& terminal : net.terminals)
+            targets.insert(index(terminal.pos));
 
         const wxPoint start = net.terminals[0].pos;
         tree.insert(index(start));
         targets.erase(index(start));
 
         // passing in front of a pin is a problem only for the other nets
-        for (size_t j=0; j<net.terminals.size(); j++)
-            addCost(net.terminals[j].pos + net.terminals[j].direction, -COST_NEAR_PIN);
+        for (auto& terminal : net.terminals)
+            addCost(terminal.pos + terminal.direction, -COST_NEAR_PIN);
 
         while (!targets.empty())
-            if (!connectNearest(order[i], tree, targets))
+            if (!connectNearest(i, tree, targets))
             {
                 if (failed == wxNOT_FOUND)
-                    failed = order[i];
+                    failed = i;
 
                 // continue from this terminal, so that at least the others get connected
                 const int isolated = *targets.begin();
-                net.unrouted.push_back(svGridEdge(start, point(isolated)));
+                net.unrouted.emplace_back(start, point(isolated));
                 tree.insert(isolated);
                 targets.erase(isolated);
             }
 
-        for (size_t j=0; j<net.terminals.size(); j++)
-            addCost(net.terminals[j].pos + net.terminals[j].direction, COST_NEAR_PIN);
+        for (auto& terminal : net.terminals)
+            addCost(terminal.pos + terminal.direction, COST_NEAR_PIN);
     }
 
     for (size_t e=0; e<m_wires.size(); e++)
@@ -393,8 +393,8 @@ struct NetSizeLess
 size_t countUnrouted(const svNetRouteArray& nets)
 {
     size_t ret = 0;
-    for (size_t i=0; i<nets.size(); i++)
-        ret += nets[i].unrouted.size();
+    for (const auto& net : nets)
+        ret += net.unrouted.size();
     return ret;
 }
 
@@ -411,32 +411,32 @@ bool isPowerNode(const svNode& node)
 svNetRouteArray routeNets(const svBaseDeviceArray& devices)
 {
     std::map<svNode, svNetRoute> byNode;
-    for (size_t i=0; i<devices.size(); i++)
-        for (unsigned int j=0; j<devices[i]->getNodesCount(); j++)
+    for (auto device : devices)
+        for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
-            const svNode& node = devices[i]->getNode(j);
+            const svNode& node = device->getNode(j);
             if (node == svGroundNode || isPowerNode(node))
                 continue;
 
             svWireTerminal t;
-            t.pos = devices[i]->getGridPosition() + devices[i]->getRelativeGridNodePosition(j);
-            t.direction = devices[i]->getRelativeGridNodeDirection(j);
-            t.externalPin = devices[i]->getSPICEid() == 0;
+            t.pos = device->getGridPosition() + device->getRelativeGridNodePosition(j);
+            t.direction = device->getRelativeGridNodeDirection(j);
+            t.externalPin = device->getSPICEid() == 0;
             byNode[node].node = node;
             byNode[node].terminals.push_back(t);
         }
 
     svNetRouteArray nets;
     std::vector<int> order;
-    for (std::map<svNode, svNetRoute>::const_iterator i=byNode.begin(); i != byNode.end(); i++)
+    for (const auto& [node, net] : byNode)
     {
         order.push_back(nets.size());
-        nets.push_back(i->second);
+        nets.push_back(net);
     }
     if (nets.empty())
         return nets;
 
-    std::stable_sort(order.begin(), order.end(), NetSizeLess(nets));
+    std::ranges::stable_sort(order, NetSizeLess(nets));
 
     // when a net cannot be routed because of the wires of the others, start again from it
     Router router(devices, nets);
@@ -449,7 +449,7 @@ svNetRouteArray routeNets(const svBaseDeviceArray& devices)
         if (failed == wxNOT_FOUND || order[0] == failed)
             break;
 
-        order.erase(std::find(order.begin(), order.end(), failed));
+        order.erase(std::ranges::find(order, failed));
         order.insert(order.begin(), failed);
     }
     return best;

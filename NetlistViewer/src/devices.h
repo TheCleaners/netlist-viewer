@@ -105,7 +105,7 @@ public:
             m_rotation = SVR_0;
         }
 
-    virtual ~svBaseDevice() {}
+    virtual ~svBaseDevice() = default;
 
 public:     // misc functions
 
@@ -149,9 +149,9 @@ public:     // node management functions
         { return m_nodes[i]; }
 
     //! Returns true if this device is connected to the given node.
-    bool isConnectedTo(const svNode& node, unsigned int* idx = NULL) const
+    bool isConnectedTo(const svNode& node, unsigned int* idx = nullptr) const
         {
-            std::vector<svNode>::const_iterator it = find(m_nodes.begin(), m_nodes.end(), node);
+            auto it = std::ranges::find(m_nodes, node);
             if (it != m_nodes.end())
             {
                 if (idx) *idx = it - m_nodes.begin();
@@ -400,12 +400,12 @@ public:
 
     //! Returns nothing because the node name to which this pin is attached is already
     //! printed by the draw() routine of svCircuit!
-    virtual wxString getDescription() const
+    wxString getDescription() const override
         { return ""; }
 
-    unsigned int getNodesCount() const { return 1; }
+    unsigned int getNodesCount() const override { return 1; }
 
-    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override
     {
         wxASSERT(nodeIdx == 0);
         if (nodeIdx == 0)
@@ -413,25 +413,25 @@ public:
         return svInvalidPoint;
     }
 
-    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const override
     {
         wxASSERT(nodeIdx == 0);
         return rotateGridDirection(wxPoint(0, 1));
     }
 
-    int getTopmostGridNodePosition() const { return 0; }
-    int getLeftmostGridNodePosition() const { return 0; }
-    int getRightmostGridNodePosition() const { return 0; }
-    int getBottommostGridNodePosition() const { return 0; }
+    int getTopmostGridNodePosition() const override { return 0; }
+    int getLeftmostGridNodePosition() const override { return 0; }
+    int getRightmostGridNodePosition() const override { return 0; }
+    int getBottommostGridNodePosition() const override { return 0; }
 
-    bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& WXUNUSED(prop))
+    bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& WXUNUSED(prop)) override
     {
         return false;
     }
 
-    char getSPICEid() const { return 0; }
-    std::string getHumanReadableDesc() const { return "EXTERNAL PIN"; }
-    svBaseDevice* clone() const { return new svExternalPin(*this); }
+    char getSPICEid() const override { return 0; }
+    std::string getHumanReadableDesc() const override { return "EXTERNAL PIN"; }
+    svBaseDevice* clone() const override { return new svExternalPin(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -449,13 +449,13 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->StrokePath(s_path);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -481,9 +481,9 @@ protected:
     static wxRealPoint getSecondGridNodePosition() { return wxRealPoint(0,1); }
 
 public:
-    unsigned int getNodesCount() const { return 2; }
+    unsigned int getNodesCount() const override { return 2; }
 
-    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override
     {
         // default orientation: vertical
         wxASSERT(nodeIdx <= 1);
@@ -501,7 +501,7 @@ public:
         return svInvalidPoint;
     }
 
-    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const override
     {
         wxASSERT(nodeIdx <= 1);
         if (nodeIdx == 0)
@@ -511,10 +511,10 @@ public:
         return wxPoint(0, 0);
     }
 
-    int getTopmostGridNodePosition() const { return m_rotation == SVR_180 ? -1 : 0; }
-    int getLeftmostGridNodePosition() const { return m_rotation == SVR_90 ? -1 : 0; }
-    int getRightmostGridNodePosition() const { return m_rotation == SVR_270 ? +1 : 0; }
-    int getBottommostGridNodePosition() const { return m_rotation == SVR_0 ? +1 : 0; }
+    int getTopmostGridNodePosition() const override { return m_rotation == SVR_180 ? -1 : 0; }
+    int getLeftmostGridNodePosition() const override { return m_rotation == SVR_90 ? -1 : 0; }
+    int getRightmostGridNodePosition() const override { return m_rotation == SVR_270 ? +1 : 0; }
+    int getBottommostGridNodePosition() const override { return m_rotation == SVR_0 ? +1 : 0; }
 };
 
 //! Abstract class which represents resistors, capacitors, inductors.
@@ -551,7 +551,7 @@ public:
         m_value = m_ic = 0;
     }
 
-    virtual wxString getDescription() const
+    wxString getDescription() const override
         {
             if (m_value != 0)
                 return svString::formatValue(m_value) + getUnit();
@@ -564,7 +564,7 @@ public:
 
     // SPICE line for such kind of devices is something like:
     //   L|C|R{name} {+node} {-node} [model] {value} [IC={initial}]
-    bool parseSPICEProperty(unsigned int j, const std::string& prop)
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
     {
         wxString strtemp;
         svString str(prop);
@@ -615,13 +615,13 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svPassiveDevice>(*this); }
 
 public:
-    svCapacitor() {}
+    svCapacitor() = default;
 
-    wxString getUnit() const { return "F"; }
+    wxString getUnit() const override { return "F"; }
 
-    char getSPICEid() const { return 'C'; }
-    std::string getHumanReadableDesc() const { return "CAPACITOR"; }
-    svBaseDevice* clone() const { return new svCapacitor(*this); }
+    char getSPICEid() const override { return 'C'; }
+    std::string getHumanReadableDesc() const override { return "CAPACITOR"; }
+    svBaseDevice* clone() const override { return new svCapacitor(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -645,13 +645,13 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->StrokePath(s_path);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -668,11 +668,11 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svPassiveDevice>(*this); }
 
 public:
-    svResistor() {}
+    svResistor() = default;
 
-    char getSPICEid() const { return 'R'; }
-    std::string getHumanReadableDesc() const { return "RESISTOR"; }
-    svBaseDevice* clone() const { return new svResistor(*this); }
+    char getSPICEid() const override { return 'R'; }
+    std::string getHumanReadableDesc() const override { return "RESISTOR"; }
+    svBaseDevice* clone() const override { return new svResistor(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -698,13 +698,13 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->StrokePath(s_path);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -721,13 +721,13 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svPassiveDevice>(*this); }
 
 public:
-    svInductor() {}
+    svInductor() = default;
 
-    wxString getUnit() const { return "H"; }
+    wxString getUnit() const override { return "H"; }
 
-    char getSPICEid() const { return 'L'; }
-    std::string getHumanReadableDesc() const { return "INDUCTOR"; }
-    svBaseDevice* clone() const { return new svInductor(*this); }
+    char getSPICEid() const override { return 'L'; }
+    std::string getHumanReadableDesc() const override { return "INDUCTOR"; }
+    svBaseDevice* clone() const override { return new svInductor(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -752,13 +752,13 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->StrokePath(s_path);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -775,11 +775,11 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svPassiveDevice>(*this); }
 
 public:
-    svDiode() {}
+    svDiode() = default;
 
     // SPICE line for such kind of devices is something like:
     //   D{name} {+node} {-node} {model} [{area}] [OFF] [IC={initial}]
-    bool parseSPICEProperty(unsigned int j, const std::string& prop)
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
     {
         if (j == 0)
             m_modelName = prop;     // NOTE: it may look like a value, e.g. "1N"
@@ -789,9 +789,9 @@ public:
         return true;
     }
 
-    char getSPICEid() const { return 'D'; }
-    std::string getHumanReadableDesc() const { return "DIODE"; }
-    svBaseDevice* clone() const { return new svDiode(*this); }
+    char getSPICEid() const override { return 'D'; }
+    std::string getHumanReadableDesc() const override { return "DIODE"; }
+    svBaseDevice* clone() const override { return new svDiode(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -813,13 +813,13 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->StrokePath(s_path);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -861,16 +861,16 @@ public:
         m_bNChannel = true;
     }
 
-    virtual wxString getDescription() const
+    wxString getDescription() const override
         { return m_modelName; }
 
     //! Returns true for N-channel (or NPN) transistors.
     bool isNChannel() const
         { return m_bNChannel; }
 
-    unsigned int getNodesCount() const { return 3; }
+    unsigned int getNodesCount() const override { return 3; }
 
-    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override
     {
         // NOTE:
         // node 0 == drain/collector
@@ -904,7 +904,7 @@ public:
         return svInvalidPoint;
     }
 
-    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const override
     {
         wxASSERT(nodeIdx <= 2);
         if (nodeIdx == 0)
@@ -916,7 +916,7 @@ public:
         return wxPoint(0, 0);
     }
 
-    int getTopmostGridNodePosition() const
+    int getTopmostGridNodePosition() const override
         {
             switch (m_rotation)
             {
@@ -927,7 +927,7 @@ public:
             }
             return 0;
         }
-    int getLeftmostGridNodePosition() const
+    int getLeftmostGridNodePosition() const override
         {
             switch (m_rotation)
             {
@@ -938,7 +938,7 @@ public:
             }
             return 0;
         }
-    int getRightmostGridNodePosition() const
+    int getRightmostGridNodePosition() const override
         {
             switch (m_rotation)
             {
@@ -949,7 +949,7 @@ public:
             }
             return 0;
         }
-    int getBottommostGridNodePosition() const
+    int getBottommostGridNodePosition() const override
         {
             switch (m_rotation)
             {
@@ -965,7 +965,7 @@ public:
     //    J{name} {d} {g} {s} {model} [{area]}
     //    M{name} {d} {g} {s} {sub} {mdl}  [L={value}]  [W={value}]
     //    Q{name} {c} {b} {e} [{subs}] {model} [{area}]
-    bool parseSPICEProperty(unsigned int j, const std::string& prop)
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
     {
         double temp;
         const wxString str(prop);
@@ -980,10 +980,10 @@ public:
         return true;
     }
 
-    void setModels(const svModelMap& models)
+    void setModels(const svModelMap& models) override
     {
         const wxString name = wxString(m_modelName).Upper();
-        const svModelMap::const_iterator it = models.find(name.ToStdString());
+        const auto it = models.find(name.ToStdString());
         if (it != models.end())
         {
             const wxString type(it->second);
@@ -1011,11 +1011,11 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svTransistorDevice>(*this); }
 
 public:
-    svMOS() {}
+    svMOS() = default;
 
-    char getSPICEid() const { return 'M'; }
-    std::string getHumanReadableDesc() const { return "MOSFET"; }
-    svBaseDevice* clone() const { return new svMOS(*this); }
+    char getSPICEid() const override { return 'M'; }
+    std::string getHumanReadableDesc() const override { return "MOSFET"; }
+    svBaseDevice* clone() const override { return new svMOS(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -1054,7 +1054,7 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); s_pathArrow.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         const wxRealPoint& gatePos = getGateGridNodePosition()*gridSpacing;
         const wxRealPoint& sourcePos = getSourceGridNodePosition()*gridSpacing;
@@ -1085,7 +1085,7 @@ public:
         }
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -1102,11 +1102,11 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svTransistorDevice>(*this); }
 
 public:
-    svBJT() {}
+    svBJT() = default;
 
-    char getSPICEid() const { return 'Q'; }
-    std::string getHumanReadableDesc() const { return "BJT"; }
-    svBaseDevice* clone() const { return new svBJT(*this); }
+    char getSPICEid() const override { return 'Q'; }
+    std::string getHumanReadableDesc() const override { return "BJT"; }
+    svBaseDevice* clone() const override { return new svBJT(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -1141,7 +1141,7 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); s_pathArrow.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         const wxRealPoint& basePos = getGateGridNodePosition()*gridSpacing;
         const wxRealPoint& emitterPos = getSourceGridNodePosition()*gridSpacing;
@@ -1172,7 +1172,7 @@ public:
         }
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -1189,11 +1189,11 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svTransistorDevice>(*this); }
 
 public:
-    svJFET() {}
+    svJFET() = default;
 
-    char getSPICEid() const { return 'J'; }
-    std::string getHumanReadableDesc() const { return "JFET"; }
-    svBaseDevice* clone() const { return new svJFET(*this); }
+    char getSPICEid() const override { return 'J'; }
+    std::string getHumanReadableDesc() const override { return "JFET"; }
+    svBaseDevice* clone() const override { return new svJFET(*this); }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
@@ -1231,7 +1231,7 @@ public:
     static void releaseGraphics()
         { s_path.UnRef(); s_pathArrow.UnRef(); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         const wxRealPoint& gatePos = getGateGridNodePosition()*gridSpacing;
         double w = gridSpacing/2.0;
@@ -1254,7 +1254,7 @@ public:
         gc->FillPath(s_pathArrow, wxODDEVEN_RULE);
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_path, gridSpacing); }
 };
 
@@ -1386,7 +1386,7 @@ private:     // serialization functions
 public:
     svIndipendentSource() { m_value = 0; m_bHasValue = false; }
 
-    virtual wxString getDescription() const
+    wxString getDescription() const override
         {
             wxString ret;
             if (m_bHasValue)
@@ -1399,7 +1399,7 @@ public:
     // SPICE line for such kind of devices is something like:
     // I|V{name} {+node} {-node} [[DC] {value}] [AC {mag} [{phase}]]
     // I|V{name} {+node} {-node} [[DC] {value}] {waveform}
-    bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& prop)
+    bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& prop) override
     {
         svString str(prop);
         double temp;
@@ -1427,7 +1427,7 @@ public:
         return true;
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_pathIndipendent, gridSpacing); }
 };
 
@@ -1441,13 +1441,13 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svIndipendentSource>(*this); }
 
 public:
-    svISource() {}
+    svISource() = default;
 
-    char getSPICEid() const { return 'I'; }
-    std::string getHumanReadableDesc() const { return "CURRENT SOURCE"; }
-    svBaseDevice* clone() const { return new svISource(*this); }
+    char getSPICEid() const override { return 'I'; }
+    std::string getHumanReadableDesc() const override { return "CURRENT SOURCE"; }
+    svBaseDevice* clone() const override { return new svISource(*this); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->SetBrush(*wxWHITE_BRUSH);
@@ -1466,13 +1466,13 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svIndipendentSource>(*this); }
 
 public:
-    svVSource() {}
+    svVSource() = default;
 
-    char getSPICEid() const { return 'V'; }
-    std::string getHumanReadableDesc() const { return "VOLTAGE SOURCE"; }
-    svBaseDevice* clone() const { return new svVSource(*this); }
+    char getSPICEid() const override { return 'V'; }
+    std::string getHumanReadableDesc() const override { return "VOLTAGE SOURCE"; }
+    svBaseDevice* clone() const override { return new svVSource(*this); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->SetBrush(*wxWHITE_BRUSH);
@@ -1568,7 +1568,7 @@ private:     // serialization functions
 public:
     svVoltageControlledSource() { m_gain = 0; }
 
-    virtual wxString getDescription() const
+    wxString getDescription() const override
         {
             if (!m_value.empty())
                 return shortenText(m_value);
@@ -1587,7 +1587,7 @@ public:
     //  E|G{name} {+node} {-node} LAPLACE {expression} {s expression}
     //  E|G{name} {+node} {-node} FREQ  {expression} (freq, gain, phase)*
     //  E|G{name} {+node} {-node} POLY(dim) {inputs X} {coeff k0,k1,...} [IC=value]
-    bool parseSPICEProperty(unsigned int j, const std::string& prop)
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
     {
         wxString strtemp;
         svString str(prop);
@@ -1598,8 +1598,8 @@ public:
         if (j == 0)
         {
             static const char* keywords[] = { "VALUE", "TABLE", "LAPLACE", "FREQ", "POLY" };
-            for (size_t i=0; i<WXSIZEOF(keywords); i++)
-                if (str.Upper().StartsWith(keywords[i], &strtemp) &&
+            for (auto& keyword : keywords)
+                if (str.Upper().StartsWith(keyword, &strtemp) &&
                     (strtemp.empty() || strtemp[0] == '=' || strtemp[0] == '(' || strtemp[0] == '{'))
                 {
                     m_value = prop;
@@ -1616,7 +1616,7 @@ public:
         return true;
     }
 
-    wxRect getRealBoundingBox(unsigned int gridSpacing) const
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
         { return getRealBoundingBoxFromPath(s_pathDipendent, gridSpacing); }
 };
 
@@ -1629,13 +1629,13 @@ private:     // serialization functions
     void serialize(Archive & ar, const unsigned int WXUNUSED(version))
         { ar & boost::serialization::base_object<svVoltageControlledSource>(*this); }
 public:
-    svESource() {}
+    svESource() = default;
 
-    char getSPICEid() const { return 'E'; }
-    std::string getHumanReadableDesc() const { return "VOLTAGE-CONTROLLED VOLTAGE SOURCE"; }
-    svBaseDevice* clone() const { return new svESource(*this); }
+    char getSPICEid() const override { return 'E'; }
+    std::string getHumanReadableDesc() const override { return "VOLTAGE-CONTROLLED VOLTAGE SOURCE"; }
+    svBaseDevice* clone() const override { return new svESource(*this); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->SetBrush(*wxWHITE_BRUSH);
@@ -1654,13 +1654,13 @@ private:     // serialization functions
         { ar & boost::serialization::base_object<svVoltageControlledSource>(*this); }
 
 public:
-    svGSource() {}
+    svGSource() = default;
 
-    char getSPICEid() const { return 'G'; }
-    std::string getHumanReadableDesc() const { return "VOLTAGE-CONTROLLED CURRENT SOURCE"; }
-    svBaseDevice* clone() const { return new svGSource(*this); }
+    char getSPICEid() const override { return 'G'; }
+    std::string getHumanReadableDesc() const override { return "VOLTAGE-CONTROLLED CURRENT SOURCE"; }
+    svBaseDevice* clone() const override { return new svGSource(*this); }
 
-    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
     {
         setupGC(gc, gridSpacing, pen);
         gc->SetBrush(*wxWHITE_BRUSH);

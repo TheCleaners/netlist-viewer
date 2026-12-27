@@ -4,8 +4,8 @@
 */
 
 #include <wx/wx.h>
-#include <math.h>
-#include <stdio.h>
+#include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <map>
 
@@ -44,7 +44,7 @@ template<class T> static bool isNChannel(const wxString& body)
     svCircuit ckt;
     CHECK(parse(body, ckt));
     const T* dev = dynamic_cast<const T*>(ckt.getDevices().at(0));
-    CHECK(dev != NULL);
+    CHECK(dev != nullptr);
     return dev && dev->isNChannel();
 }
 
@@ -59,25 +59,25 @@ static void testValues()
         { "1micro", 1e-6 }, { "1mil", 25.4e-6 }, { "4.7k", 4700 }, { "1u", 1e-6 },
         { "1\xC2\xB5" "F", 1e-6 }, { "1\xCE\xBC", 1e-6 }, { "5\xCE\xA9", 5 }
     };
-    for (size_t i=0; i<WXSIZEOF(good); i++)
+    for (auto i : good)
     {
         double v;
-        const bool ok = svString(wxString::FromUTF8(good[i].str)).getValue(&v);
-        if (!ok || fabs(v - good[i].value) > 1e-9*fabs(good[i].value))
+        const bool ok = svString(wxString::FromUTF8(i.str)).getValue(&v);
+        if (!ok || fabs(v - i.value) > 1e-9*fabs(i.value))
         {
             g_failures++;
-            printf("FAILED: '%s' parsed as %g (ok=%d)\n", good[i].str, v, ok);
+            printf("FAILED: '%s' parsed as %g (ok=%d)\n", i.str, v, ok);
         }
     }
 
     static const char* bad[] = { "", "-", ".", "Ct", "DC=4V", "IC=2", "1N4148", "2N2222", "1k5", "{r}", "e3" };
-    for (size_t i=0; i<WXSIZEOF(bad); i++)
+    for (auto& i : bad)
     {
         double v;
-        if (svString(bad[i]).getValue(&v))
+        if (svString(i).getValue(&v))
         {
             g_failures++;
-            printf("FAILED: '%s' accepted as value %g\n", bad[i], v);
+            printf("FAILED: '%s' accepted as value %g\n", i, v);
         }
     }
 
@@ -193,12 +193,12 @@ static void testTopLevel()
 // layout
 // ----------------------------------------------------------------------------
 
-typedef std::map<wxPoint, int, svGridPointLess> PointMap;
+using PointMap = std::map<wxPoint, int, svGridPointLess>;
 
 //! Returns the representative of the set containing the given point.
 static wxPoint findSet(std::map<wxPoint, wxPoint, svGridPointLess>& parent, wxPoint pt)
 {
-    while (parent.count(pt) && parent[pt] != pt)
+    while (parent.contains(pt) && parent[pt] != pt)
         pt = parent[pt];
     return pt;
 }
@@ -214,19 +214,19 @@ static wxString checkLayout(const svCircuit& ckt)
     std::map<wxPoint, svNode, svGridPointLess> pins;
     svGridEdgeSet bodies;
     size_t expected = 0, found = 0;
-    for (size_t i=0; i<devices.size(); i++)
-        for (unsigned int j=0; j<devices[i]->getNodesCount(); j++)
+    for (auto device : devices)
+        for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
-            const svNode& node = devices[i]->getNode(j);
+            const svNode& node = device->getNode(j);
             const bool marker = node == svGroundNode || isPowerNode(node);
-            const wxPoint pt = devices[i]->getGridPosition() + devices[i]->getRelativeGridNodePosition(j);
-            const wxPoint end = pt + devices[i]->getRelativeGridNodeDirection(j);
-            if (pins.count(pt) && pins[pt] != node)
+            const wxPoint pt = device->getGridPosition() + device->getRelativeGridNodePosition(j);
+            const wxPoint end = pt + device->getRelativeGridNodeDirection(j);
+            if (pins.contains(pt) && pins[pt] != node)
                 return wxString::Format("pins of %s and %s at (%d,%d)", node, pins[pt], pt.x, pt.y);
             pins[pt] = node;
             if (marker)
             {
-                if (pins.count(end) && pins[end] != node)
+                if (pins.contains(end) && pins[end] != node)
                     return wxString::Format("marker of %s over a pin of %s", node, pins[end]);
                 pins[end] = node;
                 bodies.insert(svGridPointLess()(pt, end) ? svGridEdge(pt, end) : svGridEdge(end, pt));
@@ -244,16 +244,16 @@ static wxString checkLayout(const svCircuit& ckt)
             return wxString::Format("net %s is not fully routed", nets[n].node);
 
         std::map<wxPoint, wxPoint, svGridPointLess> parent;
-        for (svGridEdgeSet::const_iterator e=nets[n].edges.begin(); e != nets[n].edges.end(); e++)
+        for (auto e=nets[n].edges.begin(); e != nets[n].edges.end(); e++)
         {
             const wxPoint delta = e->second - e->first;
             if (delta != wxPoint(1,0) && delta != wxPoint(0,1))
                 return "invalid edge";
             if (e->first.x < 0 || e->first.y < 0)
                 return "wire outside the visible area";
-            if (owner.count(*e))
+            if (owner.contains(*e))
                 return wxString::Format("nets %s and %s are overlapped", nets[n].node, nets[owner[*e]].node);
-            if (bodies.count(*e))
+            if (bodies.contains(*e))
                 return wxString::Format("net %s is over a ground or power marker", nets[n].node);
             owner[*e] = n;
 
@@ -261,9 +261,9 @@ static wxString checkLayout(const svCircuit& ckt)
             for (int k=0; k<2; k++)
             {
                 touching[ends[k]].insert(n);
-                if (pins.count(ends[k]) && pins[ends[k]] != nets[n].node)
+                if (pins.contains(ends[k]) && pins[ends[k]] != nets[n].node)
                     return wxString::Format("net %s touches a pin of %s", nets[n].node, pins[ends[k]]);
-                if (!parent.count(ends[k]))
+                if (!parent.contains(ends[k]))
                     parent[ends[k]] = ends[k];
             }
             const wxPoint a = findSet(parent, e->first), b = findSet(parent, e->second);
@@ -278,14 +278,14 @@ static wxString checkLayout(const svCircuit& ckt)
         return "some pins are missing";
 
     // different nets can share a point only if both go straight, one horizontal and one vertical
-    for (std::map<wxPoint, std::set<size_t>, svGridPointLess>::const_iterator i=touching.begin(); i != touching.end(); i++)
+    for (auto i=touching.begin(); i != touching.end(); i++)
     {
         if (i->second.size() < 2)
             continue;
         const wxPoint pt = i->first;
         const svGridEdge right(pt, pt+wxPoint(1,0)), left(pt-wxPoint(1,0), pt),
                          down(pt, pt+wxPoint(0,1)), up(pt-wxPoint(0,1), pt);
-        if (!owner.count(right) || !owner.count(left) || !owner.count(up) || !owner.count(down) ||
+        if (!owner.contains(right) || !owner.contains(left) || !owner.contains(up) || !owner.contains(down) ||
             owner[right] != owner[left] || owner[up] != owner[down])
             return wxString::Format("ambiguous crossing at (%d,%d)", pt.x, pt.y);
     }
@@ -401,19 +401,19 @@ static void testFiles(const wxString& root)
         { "tests/layout/differential-pair.cir", 0 },
         { "tests/layout/vcvs-feedback.cir", 0 }
     };
-    for (size_t i=0; i<WXSIZEOF(files); i++)
+    for (auto file : files)
     {
         svCircuitArray arr;
-        const bool ok = svParserSPICE().load(arr, (root + "/" + files[i].file).ToStdString());
+        const bool ok = svParserSPICE().load(arr, (root + "/" + file.file).ToStdString());
         if (!ok || arr.size() != 1 ||
-            (files[i].devices > 0 && arr[0].getDevices().size() != files[i].devices))
+            (file.devices > 0 && arr[0].getDevices().size() != file.devices))
         {
             g_failures++;
-            printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", files[i].file, ok,
+            printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", file.file, ok,
                    (int)arr.size(), arr.empty() ? 0 : (int)arr[0].getDevices().size());
         }
         else
-            testLayout(files[i].file, arr[0]);
+            testLayout(file.file, arr[0]);
     }
 }
 

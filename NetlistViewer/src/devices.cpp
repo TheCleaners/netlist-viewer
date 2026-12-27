@@ -20,8 +20,8 @@
 #include <wx/sstream.h>
 #include <wx/tokenzr.h>
 
-#include <string.h>
-#include <stdio.h>
+#include <cstring>
+#include <cstdio>
 
 #include <algorithm>
 
@@ -125,8 +125,8 @@ void svDeviceFactory::releaseGraphics()
 
 void svDeviceFactory::unregisterAllDevices()
 {
-    for (size_t i = 0; i < s_registered.size(); i++)
-        delete s_registered[i];
+    for (auto& i : s_registered)
+        delete i;
     s_registered.clear();
 }
 
@@ -134,8 +134,8 @@ svBaseDevice* svDeviceFactory::getDeviceMatchingIdentifier(char dev)
 {
     // IMPORTANT: never return a pointer to our internal database;
     //            always return only clones
-    for (size_t i = 0; i < s_registered.size(); i++)
-        if (s_registered[i]->getSPICEid() == dev)
-            return s_registered[i]->clone();
-    return NULL;
+    for (auto& i : s_registered)
+        if (i->getSPICEid() == dev)
+            return i->clone();
+    return nullptr;
 }

@@ -69,6 +69,8 @@ All new developments have been moved into this Github project.
 # How to build from sources
 
 NetListViewer is a pretty simple application with 2 main dependencies: [wxWidgets](https://www.wxwidgets.org/) and [Boost](https://www.boost.org/).
+A compiler with C++23 support, wxWidgets and Boost are required.
+
 Some simple notes on how to build NetListViewer for:
 
 * [Windows](NetlistViewer/build/win/README.md) 

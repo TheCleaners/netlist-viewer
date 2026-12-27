@@ -8,8 +8,8 @@
    If the set of prefixes will be extended, change this constant
    and update the table "prefix". */
 
-#include <stdio.h>
-#include <math.h>
+#include <cstdio>
+#include <cmath>
 #include <string>
 
 #define PREFIX_END      (PREFIX_START+(int)((sizeof(prefix)/sizeof(char *)-1)*3))

@@ -69,12 +69,9 @@ struct svHeadlessOptions
 {
     wxString inputPath;
     wxString outputPath;
-    bool showHelp;
+    bool showHelp = false;
 
-    svHeadlessOptions()
-        : showHelp(false)
-    {
-    }
+    svHeadlessOptions() = default;
 };
 
 class svScopedLogTarget
@@ -359,21 +356,16 @@ enum
 class SpiceViewerApp : public wxApp
 {
 public:
-    SpiceViewerApp()
-        : m_headless(false),
-          m_devicesRegistered(false),
-          m_headlessExitCode(0)
-    {
-    }
+    SpiceViewerApp() = default;
 
-    virtual bool OnInit();
-    virtual int OnRun();
-    virtual int OnExit();
+    bool OnInit() override;
+    int OnRun() override;
+    int OnExit() override;
 
 private:
-    bool m_headless;
-    bool m_devicesRegistered;
-    int m_headlessExitCode;
+    bool m_headless = false;
+    bool m_devicesRegistered = false;
+    int m_headlessExitCode = 0;
 };
 
 // define a scrollable canvas for displaying the schematic
@@ -391,7 +383,7 @@ public:
     void SetCircuit(const svCircuit& ckt)
     { 
         // the device being dragged (if any) is going to be deleted
-        m_pDraggedDev = NULL;
+        m_pDraggedDev = nullptr;
         m_idxDraggedDev = wxNOT_FOUND;
 
         m_ckt = ckt; 
@@ -555,7 +547,7 @@ bool SpiceViewerApp::OnInit()
     }
 
     // create the main application window
-    SpiceViewerFrame *frame = new SpiceViewerFrame("Netlist viewer");
+    auto *frame = new SpiceViewerFrame("Netlist viewer");
 
     // and show it (the frames, unlike simple controls, are not shown when
     // created initially)
@@ -598,7 +590,7 @@ PasteNetlistDialog::PasteNetlistDialog(wxWindow* parent)
                             wxTE_MULTILINE|wxTE_DONTWRAP);
     m_text->SetFont(wxFont(wxFontInfo(GetFont().GetPointSize()).Family(wxFONTFAMILY_TELETYPE)));
 
-    wxBoxSizer* sizer = new wxBoxSizer(wxVERTICAL);
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
     sizer->Add(new wxStaticText(this, wxID_ANY, 
                                 "Paste a SPICE netlist:"),
                wxSizerFlags().Border());
@@ -626,14 +618,14 @@ wxBEGIN_EVENT_TABLE(SpiceViewerFrame, wxFrame)
 wxEND_EVENT_TABLE()
 
 SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
-                            : wxFrame(NULL, wxID_ANY, title)
+                            : wxFrame(nullptr, wxID_ANY, title)
 {
     wxIconBundle bundle;
     bundle.AddIcon(wxIcon(icon_xpm));
     bundle.AddIcon(wxIcon(icon_small_xpm));
     SetIcons(bundle);
 
-    wxMenu *fileMenu = new wxMenu;
+    auto *fileMenu = new wxMenu;
     fileMenu->AppendCheckItem(SpiceViewer_ShowGrid, "&Show grid", 
                               "Should the grid for the devices be shown?")->Check();
     fileMenu->Append(SpiceViewer_OpenNetlist, "&Open SPICE netlist...", "Open a SPICE netlist to view");
@@ -647,12 +639,12 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
 
         // TODO: export routine for gEDA: http://geda.seul.org/wiki/geda:file_format_spec
 
-    wxMenu *helpMenu = new wxMenu;
+    auto *helpMenu = new wxMenu;
     helpMenu->Append(SpiceViewer_Help, "&Help...\tF1", "Show help page");
     helpMenu->Append(SpiceViewer_About, "&About...", "Show about dialog");
 
     // now append the freshly created menu to the menu bar...
-    wxMenuBar *menuBar = new wxMenuBar();
+    auto *menuBar = new wxMenuBar();
     menuBar->Append(fileMenu, "&File");
     menuBar->Append(helpMenu, "&Help");
 
@@ -853,7 +845,7 @@ SpiceViewerCanvas::SpiceViewerCanvas(wxFrame *parent)
         : wxScrolledCanvas(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                            wxHSCROLL | wxVSCROLL | wxFULL_REPAINT_ON_RESIZE)
 {
-    m_pDraggedDev = NULL;
+    m_pDraggedDev = nullptr;
     m_idxDraggedDev = wxNOT_FOUND;
     m_gridSize = DEFAULT_GRID_SIZE;
     m_gridPen = wxPen(*wxLIGHT_GREY, 1, wxPENSTYLE_DOT);
@@ -902,7 +894,7 @@ void SpiceViewerCanvas::OnPaint(wxPaintEvent &WXUNUSED(event))
 
 void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
 {
-    if (m_pDraggedDev != NULL || !event.LeftDown())
+    if (m_pDraggedDev != nullptr || !event.LeftDown())
         return;
 
     wxClientDC dc(this);
@@ -931,7 +923,7 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
     if (!event.LeftIsDown())
     {
         // we missed the button release event, e.g. because a dialog was opened
-        m_pDraggedDev = NULL;
+        m_pDraggedDev = nullptr;
         Refresh();
         return;
     }
@@ -972,7 +964,7 @@ void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
 {
     if (event.LeftUp())
     {
-        m_pDraggedDev = NULL;
+        m_pDraggedDev = nullptr;
         Refresh();
     }
     else if (event.RightUp() && m_pDraggedDev)

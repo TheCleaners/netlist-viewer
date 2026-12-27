@@ -40,13 +40,13 @@ class svBaseDevice;
 class svCircuit;
 struct svNetRoute;
 
-typedef boost::adjacency_matrix<boost::undirectedS> svUGraph;
-typedef std::string svNode;
-typedef std::vector<svBaseDevice*> svBaseDeviceArray;
-typedef std::vector<svCircuit> svCircuitArray;
+using svUGraph = boost::adjacency_matrix<boost::undirectedS>;
+using svNode = std::string;
+using svBaseDeviceArray = std::vector<svBaseDevice*>;
+using svCircuitArray = std::vector<svCircuit>;
 
 //! Maps the (uppercase) name of each SPICE model to its (uppercase) type, e.g. "PNP".
-typedef std::map<std::string, std::string> svModelMap;
+using svModelMap = std::map<std::string, std::string>;
 
 enum svRotation
 {
@@ -143,7 +143,7 @@ namespace serialization {
 class svString : public wxString
 {
 public:
-    svString() {}
+    svString() = default;
     svString(const wxString& str) : wxString(str) {}
     svString(const char* str) : wxString(str) {}
 
@@ -324,7 +324,7 @@ public:     // parser functions
 class svParserSPICE
 {
 public:
-    svParserSPICE() {}
+    svParserSPICE() = default;
     
     //! Loads a SPICE netlist; see parse().
     bool load(svCircuitArray& ret, const std::string& filename);

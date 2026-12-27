@@ -23,7 +23,7 @@ struct svGridPointLess
 
 //! A segment between two grid points; for the edges of a wire these are always adjacent points,
 //! and the first one is the leftmost/topmost.
-typedef std::pair<wxPoint, wxPoint> svGridEdge;
+using svGridEdge = std::pair<wxPoint, wxPoint>;
 
 struct svGridEdgeLess
 {
@@ -36,7 +36,7 @@ struct svGridEdgeLess
     }
 };
 
-typedef std::set<svGridEdge, svGridEdgeLess> svGridEdgeSet;
+using svGridEdgeSet = std::set<svGridEdge, svGridEdgeLess>;
 
 //! A device pin which must be connected to a wire.
 struct svWireTerminal
@@ -59,7 +59,7 @@ struct svNetRoute
     std::vector<svGridEdge> unrouted;
 };
 
-typedef std::vector<svNetRoute> svNetRouteArray;
+using svNetRouteArray = std::vector<svNetRoute>;
 
 //! Returns true if the given node is a power supply. The terminals connected to such nodes
 //! are drawn with a marker, like it happens for the ground, rather than with wires.
