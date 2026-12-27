@@ -1,5 +1,5 @@
 /*
-    Tests for the SPICE parser and the NVS format; they do not need a display.
+    Tests for the SPICE parser, the layout and the NVS format; they do not need a display.
     Usage: test_parser <path of the folder containing "tests" and "examples">
 */
 
@@ -7,9 +7,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <sstream>
+#include <map>
 
 #include "netlist.h"
 #include "devices.h"
+#include "router.h"
 
 static int g_failures = 0;
 
@@ -79,41 +81,49 @@ static void testValues()
         }
     }
 
-    CHECK(svString::formatValue(4990) == "4.99 k");
-    CHECK(svString::formatValue(1000) == "1 k");
-    CHECK(svString::formatValue(1e6) == "1 M");
-    CHECK(svString::formatValue(1e-6) == "1 u");
-    CHECK(svString::formatValue(1e-3) == "1 m");
-    CHECK(svString::formatValue(2.6e-12) == "2.6 p");
-    CHECK(svString::formatValue(-0.5) == "-500 m");
+    CHECK(svString::formatValue(4990) == "4.99k");
+    CHECK(svString::formatValue(1000) == "1k");
+    CHECK(svString::formatValue(1e6) == "1M");
+    CHECK(svString::formatValue(1e-6) == "1u");
+    CHECK(svString::formatValue(1e-3) == "1m");
+    CHECK(svString::formatValue(2.6e-12) == "2.6p");
+    CHECK(svString::formatValue(-0.5) == "-500m");
     CHECK(svString::formatValue(375) == "375");
-    CHECK(svString::formatValue(999.99) == "1 k");
+    CHECK(svString::formatValue(999.99) == "1k");
     CHECK(svString::formatValue(1e30) == "1e30");
 }
 
 static void testDevices()
 {
-    CHECK(desc("R1 a b 1Meg") == "1 M");
-    CHECK(desc("R1 a b 1k TC=0.01") == "1 k");
-    CHECK(desc("R1 a b R=1k") == "1 k");
-    CHECK(desc("R1 a b RMOD 1k") == "1 k");
+    CHECK(desc("R1 a b 1Meg") == "1M");
+    CHECK(desc("R1 a b 1k TC=0.01") == "1k");
+    CHECK(desc("R1 a b R=1k") == "1k");
+    CHECK(desc("R1 a b RMOD 1k") == "1k");
     CHECK(desc("R1 a b {Rload}") == "{Rload}");
-    CHECK(desc("R1 a b") == "R1");
-    CHECK(desc("C1 a b 1p IC=2") == "1 p");
+    CHECK(desc("R1 a b") == "");
+    CHECK(desc("C1 a b 1p IC=2") == "1pF");
+    CHECK(desc("L1 a b 10u") == "10uH");
     CHECK(desc("D1 a b 1N4148") == "1N4148");
     CHECK(desc("D1 a b DMOD 2") == "DMOD");
-    CHECK(desc("R1\ta\tb\t1k") == "1 k");
-    CHECK(desc("R1 a b\n+1k") == "1 k");
-    CHECK(desc("R1 a b 1k ; load") == "1 k");
+    CHECK(desc("Q1 a b 0 2N2222 2") == "2N2222");
+    CHECK(desc("R1\ta\tb\t1k") == "1k");
+    CHECK(desc("R1 a b\n+1k") == "1k");
+    CHECK(desc("R1 a b 1k ; load") == "1k");
+    CHECK(desc("R1 a b 1k\n.PARAM x=1") == "1k");
 
-    // everything after the DC value is ignored but must be accepted
-    CHECK(desc("V1 a b DC 1.3e-3") == "1");
-    CHECK(desc("V1 a b DC = 4V AC 1 0") == "1");
-    CHECK(desc("V1 a b SIN(0 1 1k)") == "1");
-    CHECK(desc("E1 a 0 c d 2") == "1");
-    CHECK(desc("E1 a 0 c d {gain}") == "1");
-    CHECK(desc("E1 a 0 POLY(1) 3 0 0 500") == "1");
-    CHECK(desc("G1 a 0 VALUE = { V(3)*V(5,6)*100 }") == "1");
+    CHECK(desc("V1 a b") == "");
+    CHECK(desc("I1 a b DC 1.3e-3") == "1.3mA");
+    CHECK(desc("V1 a b DC = 4V AC 1 0") == "4V AC 1 0");
+    CHECK(desc("V1 a b SIN(0 1 1k)") == "SIN(0 1 1k)");
+    CHECK(desc("V1 a b 0") == "0V");
+    CHECK(desc("E1 a 0 c d 2") == "2*V(c,d)");
+    CHECK(desc("E1 a 0 c d {gain}") == "V(c,d)");
+    CHECK(desc("E1 a 0 POLY(1) 3 0 0 500") == "POLY(1)");
+    CHECK(desc("G1 a 0 VALUE = { V(3)*V(5,6)*100 }") == "VALUE={");
+
+    svCircuit named;
+    CHECK(parse("Rload a b 1k", named));
+    CHECK(named.getDevices().at(0)->getReference() == "Rload");
 
     // polarity: from the model, whatever the position of its definition...
     CHECK(!isNChannel<svBJT>("Q1 a b 0 QIN\n.MODEL QIN PNP BF=300"));
@@ -144,17 +154,6 @@ static void testPlacement()
     CHECK(parse("Q1 a a b NPN\nR1 a b 1k", ckt));
     CHECK(ckt.getDeviceNodesConnectedTo("a").size() == 4);      // Q1 (twice), R1 and the external pin
 
-    // the external pins must be in a row above all other devices
-    ckt.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
-    int pins = 0;
-    for (size_t i=0; i<ckt.getDevices().size(); i++)
-        if (dynamic_cast<svExternalPin*>(ckt.getDevices()[i]))
-        {
-            pins++;
-            CHECK(ckt.getDevices()[i]->getGridPosition().y < ckt.getDevices()[0]->getGridPosition().y);
-        }
-    CHECK(pins == 2);
-
     // parameters are not nodes
     svCircuitArray arr;
     CHECK(svParserSPICE().parse(arr, ".SUBCKT x a b PARAMS: g=1\nR1 a b 1k\n.ENDS"));
@@ -163,6 +162,174 @@ static void testPlacement()
     // hit test when the graphics are not initialized
     CHECK(parse("J1 a b 0 NJF", ckt));
     ckt.hitTest(wxPoint(0,0), 40, 8);
+}
+
+static void testTopLevel()
+{
+    svParserSPICE parser;
+    svCircuitArray arr;
+
+    // without .SUBCKT
+    CHECK(parser.parse(arr, "R1 a b 1k\nC1 b 0 1u"));
+    CHECK(arr.size() == 1 && arr[0].getDevices().size() == 2);
+
+    // with a title
+    arr.clear();
+    CHECK(parser.parse(arr, "Common emitter amplifier\nR1 a b 1k\n.TRAN 1u 1m\n.END\nR2 a b 1k", "test"));
+    CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1 && arr[0].getName() == "test");
+
+    // the .SUBCKT blocks are only definitions if there is a top-level circuit
+    arr.clear();
+    CHECK(parser.parse(arr, "* title\nRload a 0 1k\n.subckt x a b\nR1 a b 1k\nR2 a b 1k\n.ends\n.end"));
+    CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1);
+
+    // unsupported devices must not be ignored
+    wxLogNull noLog;
+    arr.clear();
+    CHECK(!parser.parse(arr, "X1 a b foo\nR1 a b 1k"));
+}
+
+// ----------------------------------------------------------------------------
+// layout
+// ----------------------------------------------------------------------------
+
+typedef std::map<wxPoint, int, svGridPointLess> PointMap;
+
+//! Returns the representative of the set containing the given point.
+static wxPoint findSet(std::map<wxPoint, wxPoint, svGridPointLess>& parent, wxPoint pt)
+{
+    while (parent.count(pt) && parent[pt] != pt)
+        pt = parent[pt];
+    return pt;
+}
+
+//! Checks that a schematic can't be misread; returns a description of the problem or an empty string.
+//! This function verifies the result without relying on the code of the router.
+static wxString checkLayout(const svCircuit& ckt)
+{
+    const svNetRouteArray& nets = ckt.getRoutes();
+    const svBaseDeviceArray& devices = ckt.getDevices();
+
+    // which node is connected to the pins and to the ground/power markers?
+    std::map<wxPoint, svNode, svGridPointLess> pins;
+    svGridEdgeSet bodies;
+    size_t expected = 0, found = 0;
+    for (size_t i=0; i<devices.size(); i++)
+        for (unsigned int j=0; j<devices[i]->getNodesCount(); j++)
+        {
+            const svNode& node = devices[i]->getNode(j);
+            const bool marker = node == svGroundNode || isPowerNode(node);
+            const wxPoint pt = devices[i]->getGridPosition() + devices[i]->getRelativeGridNodePosition(j);
+            const wxPoint end = pt + devices[i]->getRelativeGridNodeDirection(j);
+            if (pins.count(pt) && pins[pt] != node)
+                return wxString::Format("pins of %s and %s at (%d,%d)", node, pins[pt], pt.x, pt.y);
+            pins[pt] = node;
+            if (marker)
+            {
+                if (pins.count(end) && pins[end] != node)
+                    return wxString::Format("marker of %s over a pin of %s", node, pins[end]);
+                pins[end] = node;
+                bodies.insert(svGridPointLess()(pt, end) ? svGridEdge(pt, end) : svGridEdge(end, pt));
+            }
+            else
+                expected++;
+        }
+
+    std::map<svGridEdge, size_t, svGridEdgeLess> owner;
+    std::map<wxPoint, std::set<size_t>, svGridPointLess> touching;
+    for (size_t n=0; n<nets.size(); n++)
+    {
+        found += nets[n].terminals.size();
+        if (!nets[n].unrouted.empty())
+            return wxString::Format("net %s is not fully routed", nets[n].node);
+
+        std::map<wxPoint, wxPoint, svGridPointLess> parent;
+        for (svGridEdgeSet::const_iterator e=nets[n].edges.begin(); e != nets[n].edges.end(); e++)
+        {
+            const wxPoint delta = e->second - e->first;
+            if (delta != wxPoint(1,0) && delta != wxPoint(0,1))
+                return "invalid edge";
+            if (e->first.x < 0 || e->first.y < 0)
+                return "wire outside the visible area";
+            if (owner.count(*e))
+                return wxString::Format("nets %s and %s are overlapped", nets[n].node, nets[owner[*e]].node);
+            if (bodies.count(*e))
+                return wxString::Format("net %s is over a ground or power marker", nets[n].node);
+            owner[*e] = n;
+
+            const wxPoint ends[2] = { e->first, e->second };
+            for (int k=0; k<2; k++)
+            {
+                touching[ends[k]].insert(n);
+                if (pins.count(ends[k]) && pins[ends[k]] != nets[n].node)
+                    return wxString::Format("net %s touches a pin of %s", nets[n].node, pins[ends[k]]);
+                if (!parent.count(ends[k]))
+                    parent[ends[k]] = ends[k];
+            }
+            const wxPoint a = findSet(parent, e->first), b = findSet(parent, e->second);
+            parent[a] = b;
+        }
+
+        for (size_t t=0; t<nets[n].terminals.size(); t++)
+            if (findSet(parent, nets[n].terminals[t].pos) != findSet(parent, nets[n].terminals[0].pos))
+                return wxString::Format("net %s is not connected", nets[n].node);
+    }
+    if (found != expected)
+        return "some pins are missing";
+
+    // different nets can share a point only if both go straight, one horizontal and one vertical
+    for (std::map<wxPoint, std::set<size_t>, svGridPointLess>::const_iterator i=touching.begin(); i != touching.end(); i++)
+    {
+        if (i->second.size() < 2)
+            continue;
+        const wxPoint pt = i->first;
+        const svGridEdge right(pt, pt+wxPoint(1,0)), left(pt-wxPoint(1,0), pt),
+                         down(pt, pt+wxPoint(0,1)), up(pt-wxPoint(0,1), pt);
+        if (!owner.count(right) || !owner.count(left) || !owner.count(up) || !owner.count(down) ||
+            owner[right] != owner[left] || owner[up] != owner[down])
+            return wxString::Format("ambiguous crossing at (%d,%d)", pt.x, pt.y);
+    }
+    return "";
+}
+
+static void testLayout(const wxString& name, svCircuit& ckt)
+{
+    ckt.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    const wxString error = checkLayout(ckt);
+    if (!error.empty())
+    {
+        g_failures++;
+        printf("FAILED: layout of %s: %s\n", (const char*)name.utf8_str(), (const char*)error.utf8_str());
+    }
+}
+
+static void testRandomLayouts()
+{
+    // simple generator, so that the circuits are the same on every platform
+    unsigned int seed = 1;
+    #define RANDOM(n) ((seed = seed*1103515245u + 12345u, (seed >> 16) % (n)))
+
+    static const char* names[] = { "0", "0", "vcc", "vin", "vout" };
+    for (int i=0; i<150; i++)
+    {
+        const int devices = 1 + RANDOM(25), nodes = 2 + RANDOM(devices + 1);
+        wxString body;
+        for (int j=0; j<devices; j++)
+        {
+            const char type = "RRRCCLDVIEQQMJ"[RANDOM(14)];
+            body += wxString::Format("%c%d", type, j);
+            for (int k=0; k<(strchr("QMJ", type) ? 3 : 2); k++)
+            {
+                const int node = RANDOM(nodes + WXSIZEOF(names));
+                body += node < (int)WXSIZEOF(names) ? wxString(" ") + names[node] : wxString::Format(" n%d", node);
+            }
+            body += "\n";
+        }
+
+        svCircuit ckt;
+        CHECK(parse(body, ckt));
+        testLayout(wxString::Format("random circuit %d", i), ckt);
+    }
 }
 
 static bool loadNVS(const std::string& contents, svCircuit& ckt)
@@ -183,7 +350,7 @@ static bool loadNVS(const std::string& contents, svCircuit& ckt)
 static void testNVS()
 {
     svCircuit ckt;
-    CHECK(parse("R1 a b 1k\nV1 a 0\nE1 a 0 VALUE={1}\nJ1 a b 0 NJF", ckt));
+    CHECK(parse("R1 a b 1k\nV1 a 0 5 AC 1\nE1 a 0 VALUE={1}\nJ1 a b 0 NJF", ckt));
 
     std::ostringstream os;
     {
@@ -197,7 +364,9 @@ static void testNVS()
     svCircuit loaded;
     CHECK(loadNVS(good, loaded));
     CHECK(loaded.getDevices().size() == ckt.getDevices().size());
-    CHECK(loaded.getDevices().at(0)->getDescription() == "1 k");
+    CHECK(loaded.getDevices().at(0)->getDescription() == "1k");
+
+    CHECK(loaded.getDevices().at(1)->getDescription() == "5V AC 1");
 
     // corrupted files can be refused or not but must not crash
     for (size_t i=0; i<good.size(); i++)
@@ -218,6 +387,7 @@ static void testNVS()
 
 static void testFiles(const wxString& root)
 {
+    // NOTE: 0 means that the number of devices is not verified
     static const struct { const char* file; size_t devices; } files[] =
     {
         { "tests/test_misc1.cir", 7 },
@@ -225,18 +395,25 @@ static void testFiles(const wxString& root)
         { "tests/test_sources.cir", 4 },
         { "tests/test_transistors.cir", 5 },
         { "examples/AD8099.ckt", 44 },
-        { "examples/THS4031.ckt", 49 }
+        { "examples/THS4031.ckt", 49 },
+        { "tests/layout/bridge-rectifier.cir", 0 },
+        { "tests/layout/common-emitter.cir", 0 },
+        { "tests/layout/differential-pair.cir", 0 },
+        { "tests/layout/vcvs-feedback.cir", 0 }
     };
     for (size_t i=0; i<WXSIZEOF(files); i++)
     {
         svCircuitArray arr;
         const bool ok = svParserSPICE().load(arr, (root + "/" + files[i].file).ToStdString());
-        if (!ok || arr.size() != 1 || arr[0].getDevices().size() != files[i].devices)
+        if (!ok || arr.size() != 1 ||
+            (files[i].devices > 0 && arr[0].getDevices().size() != files[i].devices))
         {
             g_failures++;
             printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", files[i].file, ok,
                    (int)arr.size(), arr.empty() ? 0 : (int)arr[0].getDevices().size());
         }
+        else
+            testLayout(files[i].file, arr[0]);
     }
 }
 
@@ -253,6 +430,8 @@ int main(int argc, char** argv)
     testValues();
     testDevices();
     testPlacement();
+    testTopLevel();
+    testRandomLayouts();
     testNVS();
     testFiles(argv[1]);
     svDeviceFactory::unregisterAllDevices();

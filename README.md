@@ -5,6 +5,23 @@
 Netlist Viewer is a tool capable of loading SPICE netlists and convert them in a schematic (i.e. graphical) format.
 The graphical representations helps to understand the electrical/electronic circuit represented by the SPICE netlist, and save some tedious work.
 
+# Features
+
+* Open a SPICE netlist from a file or paste its text (`File -> Paste SPICE netlist...`).
+* Automatic placement of the devices and routing of the wires. Different nets never overlap: they can only cross at a right angle, and connections are marked with a dot.
+* Move the devices with the left mouse button; click the right one while dragging to rotate them.
+* Zoom with CTRL and the mouse wheel.
+* Save and load the schematic in the native NVS format.
+* Render a netlist to a PNG image from the command line:
+
+```
+NetlistViewer --input circuit.cir --output circuit.png
+```
+
+Subcircuit instances (`X`), current-controlled sources (`F`, `H`) and some other devices are not supported yet.
+
+The automatic placement and the PNG export are based on the work of [Zeyad Abbas](https://github.com/ZeyadAbbas/netlist-viewer).
+
 # What is a netlist?
 
 A [circuit diagram](https://en.wikipedia.org/wiki/Circuit_diagram) can be represented in a very compact form using a [netlist](https://en.wikipedia.org/wiki/Netlist). Wikipedia's definition of the netlist is "a list of the electronic components in a circuit and a list of the nodes they are connected to".

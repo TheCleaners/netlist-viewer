@@ -36,10 +36,12 @@
     <ClCompile Include="..\..\src\devices.cpp" />
     <ClCompile Include="..\..\src\eng.cpp" />
     <ClCompile Include="..\..\src\netlist.cpp" />
+    <ClCompile Include="..\..\src\router.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\src\devices.h" />
     <ClInclude Include="..\..\src\netlist.h" />
+    <ClInclude Include="..\..\src\router.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\resources.rc" />

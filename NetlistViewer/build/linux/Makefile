@@ -46,6 +46,7 @@ SPICE_VIEWER_OBJECTS =  \
 	$(COMPILER_PREFIX)/spice_viewer_app.o \
 	$(COMPILER_PREFIX)/spice_viewer_eng.o \
 	$(COMPILER_PREFIX)/spice_viewer_netlist.o \
+	$(COMPILER_PREFIX)/spice_viewer_router.o \
 	$(COMPILER_PREFIX)/spice_viewer_devices.o
 
 INSTALL_DIR=`$(WX_CONFIG) --prefix`/bin
@@ -80,6 +81,9 @@ $(COMPILER_PREFIX)/spice_viewer_eng.o: ../../src/eng.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_netlist.o: ../../src/netlist.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
+
+$(COMPILER_PREFIX)/spice_viewer_router.o: ../../src/router.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_devices.o: ../../src/devices.cpp

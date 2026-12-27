@@ -54,5 +54,5 @@ std::string eng(double value, int digits, int numeric)
 
     if (expof10 == 0)
         return sign + mantissa;
-    return sign + mantissa + " " + prefix[(expof10-PREFIX_START)/3];
+    return sign + mantissa + prefix[(expof10-PREFIX_START)/3];
 }

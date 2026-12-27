@@ -14,6 +14,8 @@
 // headers
 // ----------------------------------------------------------------------------
 
+#include <algorithm>
+
 #include "netlist.h"
 
 
@@ -64,6 +66,21 @@ protected:
             return wxRect(r.m_x, r.m_y, r.m_width, r.m_height);
         }
 
+    //! Rotates an axis-aligned direction using the same convention as the
+    //! device graphics and relative node positions.
+    wxPoint rotateGridDirection(const wxPoint& direction) const
+    {
+        switch (m_rotation)
+        {
+        case SVR_0:   return direction;
+        case SVR_90:  return wxPoint(-direction.y, direction.x);
+        case SVR_180: return wxPoint(-direction.x, -direction.y);
+        case SVR_270: return wxPoint(direction.y, -direction.x);
+        }
+
+        return direction;
+    }
+
 private:     // serialization functions
 
     friend class boost::serialization::access;
@@ -95,10 +112,13 @@ public:     // misc functions
     //! Returns an uppercase string with a human-readable description of this device.
     virtual std::string getHumanReadableDesc() const = 0;
 
-    //! Returns a description string for this device.
-    //! Some devices will return their "value" instead of their name here.
+    //! Returns the full name of this device in the netlist, e.g. "R1".
+    wxString getReference() const
+        { return getSPICEid() ? wxString(wxUniChar(getSPICEid())) + m_name : wxString(m_name); }
+
+    //! Returns the text to show below the name of this device, e.g. its value or its model.
     virtual wxString getDescription() const
-        { return m_name; }
+        { return ""; }
 
     //! Clones this instance and returns the just allocated object.
     virtual svBaseDevice* clone() const = 0;
@@ -175,16 +195,84 @@ public:     // drawing functions
     virtual void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const = 0;
 
     //! Draws this device annotating next to it also its value.
-    void drawWithDesc(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    //! Returns the area used by the text.
+    wxRect2DDouble drawWithDesc(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
         {
             draw(gc, gridSpacing, pen);
 
-            wxGraphicsMatrix m = gc->CreateMatrix();
-            m.Translate((m_position.x+0.5)*gridSpacing, (m_position.y+0.5)*gridSpacing);
-            m.Rotate(int(m_rotation+1)*M_PI/2);
-            gc->SetTransform(m);
+            const wxString name = getReference();
+            const wxString detail = getDescription();
+            const bool showDetail = !detail.empty() && detail != name;
+            if (name.empty() && !showDetail)
+                return wxRect2DDouble(0, 0, 0, 0);
 
-            gc->DrawText(getDescription(), 0, 0);
+            // Keep schematic annotations horizontal regardless of component
+            // orientation. This is easier to scan than rotating values with
+            // the symbol body and matches conventional schematics.
+            gc->SetTransform(gc->CreateMatrix());
+            wxFont nameFont = *wxSWISS_FONT;
+            nameFont.SetWeight(wxFONTWEIGHT_BOLD);
+            wxFont detailFont = *wxSWISS_FONT;
+            if (detailFont.GetPointSize() > 7)
+                detailFont.SetPointSize(detailFont.GetPointSize()-1);
+
+            wxDouble nameW = 0, nameH = 0, detailW = 0, detailH = 0;
+            wxDouble descent = 0, externalLeading = 0;
+            if (!name.empty())
+            {
+                gc->SetFont(nameFont, *wxBLACK);
+                gc->GetTextExtent(name, &nameW, &nameH,
+                                  &descent, &externalLeading);
+            }
+            if (showDetail)
+            {
+                gc->SetFont(detailFont, *wxBLACK);
+                gc->GetTextExtent(detail, &detailW, &detailH,
+                                  &descent, &externalLeading);
+            }
+
+            const double lineGap = showDetail && !name.empty() ? 1.0 : 0.0;
+            const double textW = std::max(nameW, detailW);
+            const double textH = nameH + lineGap + detailH;
+
+            const wxRect bb = getRealBoundingBox(gridSpacing);
+            // Leave enough white space that ref/value text never visually
+            // merges with a component lead or body at the normal 40 px grid.
+            const double gap = std::max(6.0, gridSpacing / 5.0);
+            double x = bb.GetLeft();
+            double y = bb.GetTop() - textH - gap;
+
+            // Tall parts read best with their annotation on the right.
+            // Horizontal parts keep the annotation centered above.
+            if (bb.GetHeight() >= bb.GetWidth())
+            {
+                x = bb.GetRight() + gap;
+                y = bb.GetTop() + (bb.GetHeight() - textH) / 2.0;
+            }
+            else
+            {
+                x = bb.GetLeft() + (bb.GetWidth() - textW) / 2.0;
+            }
+
+            const wxRect2DDouble area(x, y, textW, textH);
+            if (!name.empty())
+            {
+                gc->SetFont(nameFont, *wxBLACK);
+                const double lineX = bb.GetHeight() >= bb.GetWidth()
+                    ? x
+                    : x + (textW-nameW)/2.0;
+                gc->DrawText(name, lineX, y);
+                y += nameH + lineGap;
+            }
+            if (showDetail)
+            {
+                gc->SetFont(detailFont, *wxBLACK);
+                const double lineX = bb.GetHeight() >= bb.GetWidth()
+                    ? x
+                    : x + (textW-detailW)/2.0;
+                gc->DrawText(detail, lineX, y);
+            }
+            return area;
         }
 
     //! Returns the grid position (relative to zero-th node) for the given node index
@@ -193,6 +281,11 @@ public:     // drawing functions
     //! Note that the values returned by this function define the (default) orientation
     //! of the component.
     virtual wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const = 0;
+
+    //! Returns the direction in which a wire should leave the given terminal.
+    //! The result is one axis-aligned grid step pointing away from the body of
+    //! the component, including the current device rotation.
+    virtual wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const = 0;
 
     //! @overload
     //! Returns the grid position for the given node. If this device is
@@ -218,6 +311,10 @@ public:     // drawing functions
     //! equally ok to draw the device in those rotation values.
     virtual double getRotationPredisposition(svRotation /*rot*/) const
         { return 1; }
+
+    //! Returns the rotation value for this device.
+    svRotation getRotation() const
+        { return m_rotation; }
 
     //! Sets the rotation value for this device.
     void setRotation(svRotation rot)
@@ -316,6 +413,12 @@ public:
         return svInvalidPoint;
     }
 
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    {
+        wxASSERT(nodeIdx == 0);
+        return rotateGridDirection(wxPoint(0, 1));
+    }
+
     int getTopmostGridNodePosition() const { return 0; }
     int getLeftmostGridNodePosition() const { return 0; }
     int getRightmostGridNodePosition() const { return 0; }
@@ -398,6 +501,16 @@ public:
         return svInvalidPoint;
     }
 
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    {
+        wxASSERT(nodeIdx <= 1);
+        if (nodeIdx == 0)
+            return rotateGridDirection(wxPoint(0, -1));
+        if (nodeIdx == 1)
+            return rotateGridDirection(wxPoint(0, 1));
+        return wxPoint(0, 0);
+    }
+
     int getTopmostGridNodePosition() const { return m_rotation == SVR_180 ? -1 : 0; }
     int getLeftmostGridNodePosition() const { return m_rotation == SVR_90 ? -1 : 0; }
     int getRightmostGridNodePosition() const { return m_rotation == SVR_270 ? +1 : 0; }
@@ -441,11 +554,13 @@ public:
     virtual wxString getDescription() const
         {
             if (m_value != 0)
-                return svString::formatValue(m_value);
-            if (!m_modelName.empty())
-                return m_modelName;
-            return wxString::Format("%c%s", getSPICEid(), m_name);
+                return svString::formatValue(m_value) + getUnit();
+            return m_modelName;
         }
+
+    //! Returns the measurement unit to show after the value.
+    virtual wxString getUnit() const
+        { return ""; }
 
     // SPICE line for such kind of devices is something like:
     //   L|C|R{name} {+node} {-node} [model] {value} [IC={initial}]
@@ -501,6 +616,8 @@ private:     // serialization functions
 
 public:
     svCapacitor() {}
+
+    wxString getUnit() const { return "F"; }
 
     char getSPICEid() const { return 'C'; }
     std::string getHumanReadableDesc() const { return "CAPACITOR"; }
@@ -605,6 +722,8 @@ private:     // serialization functions
 
 public:
     svInductor() {}
+
+    wxString getUnit() const { return "H"; }
 
     char getSPICEid() const { return 'L'; }
     std::string getHumanReadableDesc() const { return "INDUCTOR"; }
@@ -742,6 +861,9 @@ public:
         m_bNChannel = true;
     }
 
+    virtual wxString getDescription() const
+        { return m_modelName; }
+
     //! Returns true for N-channel (or NPN) transistors.
     bool isNChannel() const
         { return m_bNChannel; }
@@ -780,6 +902,18 @@ public:
             }
         }
         return svInvalidPoint;
+    }
+
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const
+    {
+        wxASSERT(nodeIdx <= 2);
+        if (nodeIdx == 0)
+            return rotateGridDirection(wxPoint(0, -1));
+        if (nodeIdx == 1)
+            return rotateGridDirection(wxPoint(-1, 0));
+        if (nodeIdx == 2)
+            return rotateGridDirection(wxPoint(0, 1));
+        return wxPoint(0, 0);
     }
 
     int getTopmostGridNodePosition() const
@@ -1131,6 +1265,10 @@ public:
 class svSource : public svTwoPolesDevice
 {
 protected:
+    //! Truncates texts too long for a schematic, e.g. the definition of a PWL source.
+    static wxString shortenText(const wxString& text)
+        { return text.size() > 24 ? text.Left(22) + "..." : text; }
+
     //! The graphics paths. Filled by initGraphics(), they're used by draw() for painting.
     static wxGraphicsPath s_pathIndipendent,    // a circle
                           s_pathDipendent,      // a rombo
@@ -1171,9 +1309,10 @@ public:
 
         s_pathCurrentArrow = gc->CreatePath();
         wxASSERT(!s_pathCurrentArrow.IsNull());
-        s_pathCurrentArrow.MoveToPoint(plusPos.x-arrowSz,plusPos.y+r+w+arrowSz);
-        s_pathCurrentArrow.AddLineToPoint(plusPos.x+arrowSz,plusPos.y+r+w+arrowSz);
-        s_pathCurrentArrow.AddLineToPoint(plusPos.x,plusPos.y+r+w);
+        // in SPICE the current flows from the first node to the second one through the source
+        s_pathCurrentArrow.MoveToPoint(minusPos.x-arrowSz,minusPos.y-r-w-arrowSz);
+        s_pathCurrentArrow.AddLineToPoint(minusPos.x+arrowSz,minusPos.y-r-w-arrowSz);
+        s_pathCurrentArrow.AddLineToPoint(minusPos.x,minusPos.y-r-w);
         s_pathCurrentArrow.CloseSubpath();
 
         s_pathVoltageSigns = gc->CreatePath();
@@ -1222,23 +1361,40 @@ public:
 */
 class svIndipendentSource : public svSource
 {
+    //! The DC value; it's valid only if m_bHasValue is true.
     double m_value;
+    bool m_bHasValue;
 
-    //! Used only while parsing: true if the remaining properties must be ignored.
-    bool m_bValueParsed;
+    //! The rest of the definition of this source, e.g. "AC 1" or "SIN(0 1 1k)".
+    std::string m_waveform;
 
 private:     // serialization functions
     friend class boost::serialization::access;
 
     template<class Archive>
-    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+    void serialize(Archive & ar, const unsigned int version)
         {
             ar & boost::serialization::base_object<svSource>(*this);
             ar & m_value;
+            if (version >= 1)
+            {
+                ar & m_bHasValue;
+                ar & m_waveform;
+            }
         }
 
 public:
-    svIndipendentSource() { m_value = 0; m_bValueParsed = false; }
+    svIndipendentSource() { m_value = 0; m_bHasValue = false; }
+
+    virtual wxString getDescription() const
+        {
+            wxString ret;
+            if (m_bHasValue)
+                ret = svString::formatValue(m_value) + (getSPICEid() == 'I' ? "A" : "V");
+            if (!ret.empty() && !m_waveform.empty())
+                ret += " ";
+            return shortenText(ret + m_waveform);
+        }
 
     // SPICE line for such kind of devices is something like:
     // I|V{name} {+node} {-node} [[DC] {value}] [AC {mag} [{phase}]]
@@ -1248,17 +1404,25 @@ public:
         svString str(prop);
         double temp;
 
-        if (m_bValueParsed || str.Upper() == "DC")
-            return true;
+        if (m_waveform.empty() && !m_bHasValue)
+        {
+            if (str.Upper() == "DC")
+                return true;
+            if (str.Upper().StartsWith("DC="))
+                str = str.Mid(3);
+            if (str.getValue(&temp))
+            {
+                m_value = temp;
+                m_bHasValue = true;
+                return true;
+            }
+        }
 
-        if (str.Upper().StartsWith("DC="))
-            str = str.Mid(3);
-
-        // if this is not a number, then it's an expression, the AC keyword or a
-        // waveform like SIN(...): they are not supported and are ignored
-        if (str.getValue(&temp))
-            m_value = temp;
-        m_bValueParsed = true;
+        // this is an expression, the AC keyword or a waveform like SIN(...):
+        // we don't need to understand it, just to show it
+        if (!m_waveform.empty())
+            m_waveform += " ";
+        m_waveform += str.ToStdString();
 
         return true;
     }
@@ -1404,6 +1568,18 @@ private:     // serialization functions
 public:
     svVoltageControlledSource() { m_gain = 0; }
 
+    virtual wxString getDescription() const
+        {
+            if (!m_value.empty())
+                return shortenText(m_value);
+            if (m_ctrlNode1.empty() || m_ctrlNode2.empty())
+                return "";
+
+            // the control nodes are not drawn, thus show them here
+            const wxString ctrl = wxString::Format("V(%s,%s)", m_ctrlNode1, m_ctrlNode2);
+            return m_gain != 0 ? svString::formatValue(m_gain) + "*" + ctrl : ctrl;
+        }
+
     // SPICE line for such kind of devices is something like:
     //  E|G{name} {+node} {-node} {+cntrl} {-cntrl} {gain}
     //  E|G{name} {+node} {-node} VALUE {expression}
@@ -1494,6 +1670,9 @@ public:
 };
 
 // TODO svCurrentControlledSource
+
+// version 1: added svIndipendentSource::m_bHasValue and m_waveform
+BOOST_CLASS_VERSION(svIndipendentSource, 1)
 
 
 

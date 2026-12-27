@@ -19,6 +19,7 @@
 #include <wx/wfstream.h>
 #include <wx/sstream.h>
 #include <wx/tokenzr.h>
+#include <wx/filename.h>
 
 #include <string.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "router.h"
 
 
 /*
@@ -183,6 +185,38 @@ static svModelMap parseModels(const wxArrayString& lines)
     return ret;
 }
 
+static bool containsDigit(const wxString& value)
+{
+    for (size_t i=0; i<value.size(); i++)
+        if (value[i] >= '0' && value[i] <= '9')
+            return true;
+    return false;
+}
+
+//! Returns true if the given line, which may be the title of the netlist, is instead
+//! the definition of a device.
+static bool looksLikeDevice(const wxString& line)
+{
+    const wxArrayString arr = wxStringTokenize(line, " ", wxTOKEN_STRTOK);
+    if (arr.size() < 3)
+        return false;
+
+    // e.g. "R1" or "RLOAD", but not "Resistor"; this includes devices which are not supported:
+    // it's better to give an error than to show an incomplete circuit
+    const wxString suffix = arr[0].Mid(1);
+    if (containsDigit(suffix) || (suffix.size() > 1 && suffix == suffix.Upper()))
+        return true;
+
+    svBaseDevice* dev = svDeviceFactory::getDeviceMatchingIdentifier(arr[0].Upper()[0]);
+    const bool enoughNodes = dev && arr.size() > dev->getNodesCount();
+    delete dev;
+
+    for (size_t i=1; i<arr.size() && enoughNodes; i++)
+        if (containsDigit(arr[i]))
+            return true;
+    return false;
+}
+
 bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
 {
     wxFileInputStream input_stream(filename);
@@ -199,14 +233,15 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
         return false;
     }
 
-    return parse(ret, netlist_contents.GetString());
+    return parse(ret, netlist_contents.GetString(), wxFileName(wxString(filename)).GetName());
 }
 
-bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist)
+bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wxString& name)
 {
     // first of all, split the netlist at newline boundaries
     wxArrayString lines = wxStringTokenize(netlist, "\n");
     wxArrayString toparse;
+    bool hasTitle = false;
     for (size_t i=0; i<lines.size(); i++)
     {
         lines[i] = normalizeLine(lines[i]);
@@ -217,7 +252,11 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist)
 
         // discard comments
         if (lines[i].StartsWith("*"))
+        {
+            if (toparse.empty())
+                hasTitle = true;        // the first line is the title of the netlist
             continue;
+        }
 
         // + is the continuation character in SPICE syntax
         if (lines[i].StartsWith("+"))
@@ -240,67 +279,447 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist)
 
     const svModelMap models = parseModels(toparse);
 
-    // handle some special SPICE statements
-    // (the .SUBCKT statement)
-    for (size_t i=0; i<toparse.size(); i++)
+    // find the .SUBCKT blocks and collect the statements of the top-level circuit
+    std::vector<size_t> subcktStart, subcktEnd;
+    wxArrayString toplevel;
+    bool foundEnd = false;
+    for (size_t i=0; i<toparse.size() && !foundEnd; i++)
     {
-        wxString strtemp;
-        if (toparse[i].StartsWith(".SUBCKT ", &strtemp))
+        const wxString statement = toparse[i].BeforeFirst(' ').Upper();
+        if (statement == ".SUBCKT")
         {
-            size_t startIdx = i+1;
-
-            // search for the end of this .SUBCKT
-            int endIdx = -1;
-            for (size_t j=startIdx; j<toparse.size(); j++)
+            size_t end = i+1;
+            while (end < toparse.size() && toparse[end].BeforeFirst(' ').Upper() != ".ENDS")
+                end++;
+            if (end == toparse.size())
             {
-                wxArrayString arr = wxStringTokenize(toparse[j], " ", wxTOKEN_DEFAULT);
-                if (arr.size() > 0 && arr[0] == ".ENDS")
-                {
-                    endIdx = j;
-                    break;
-                }
-            }
-
-            if (endIdx == -1)
-            {
-                wxLogError("Could not find the .ENDS statement for the .SUBCKT statement of line %zu", startIdx);
+                wxLogError("Could not find the .ENDS statement for the .SUBCKT statement of line %zu", i+1);
                 return false;
             }
 
-            // parse the subcircuit we just found
-            svCircuit sub;
-            if (!sub.parseSPICESubCkt(toparse, startIdx, (size_t)endIdx))
-                return false;
-            sub.setModels(models);
-
-            // parse arguments of this SUBCKT statement 
-            wxArrayString subckt_args = wxStringTokenize(strtemp, " ", wxTOKEN_DEFAULT);
-            if (subckt_args.size() > 0)
-            {
-                sub.setName(subckt_args[0].ToStdString());
-                subckt_args.erase(subckt_args.begin());
-            }
-            for (size_t j=0; j<subckt_args.size(); j++)
-            {
-                // the nodes may be followed by the parameters of the subcircuit
-                if (subckt_args[j].Upper() == "PARAMS:" || subckt_args[j].Contains("="))
-                    break;
-
-                // convert to lowercase because SPICE is case insensitive
-                sub.addExternalNode(subckt_args[j].Lower().ToStdString());
-            }
-
-            // now finally we can save the parsed subcircuit
-            ret.push_back(sub);
+            subcktStart.push_back(i);
+            subcktEnd.push_back(end);
+            i = end;
         }
+        else if (statement == ".END")
+            foundEnd = true;
+        else if (statement == ".TITLE")
+            hasTitle = true;
+        else if (!statement.StartsWith("."))
+        {
+            // the first line of a SPICE file is its title
+            if (toplevel.empty() && !hasTitle && !looksLikeDevice(toparse[i]))
+                hasTitle = true;
+            else
+                toplevel.push_back(toparse[i]);
+        }
+    }
+
+    if (!toplevel.empty() && (subcktStart.empty() || foundEnd))
+    {
+        svCircuit circuit;
+        if (!circuit.parseSPICESubCkt(toplevel, 0, toplevel.size()))
+            return false;
+        circuit.setModels(models);
+        circuit.setName(name.ToStdString());
+        ret.push_back(circuit);
+        return true;
+    }
+
+    for (size_t i=0; i<subcktStart.size(); i++)
+    {
+        svCircuit sub;
+        if (!sub.parseSPICESubCkt(toparse, subcktStart[i]+1, subcktEnd[i]))
+            return false;
+        sub.setModels(models);
+
+        // parse arguments of this SUBCKT statement 
+        const wxArrayString args = wxStringTokenize(toparse[subcktStart[i]], " ", wxTOKEN_STRTOK);
+        if (args.size() > 1)
+            sub.setName(args[1].ToStdString());
+        for (size_t j=2; j<args.size(); j++)
+        {
+            // the nodes may be followed by the parameters of the subcircuit
+            if (args[j].Upper() == "PARAMS:" || args[j].Contains("="))
+                break;
+
+            // convert to lowercase because SPICE is case insensitive
+            sub.addExternalNode(args[j].Lower().ToStdString());
+        }
+
+        ret.push_back(sub);
     }
 
     return true;
 }
 
 // ----------------------------------------------------------------------------
+// automatic placement
+// (based on the work of Zeyad Abbas: https://github.com/ZeyadAbbas/netlist-viewer)
+// ----------------------------------------------------------------------------
+
+namespace
+{
+
+static bool isInputLikeNode(const svNode& node)
+{
+    const wxString upper = wxString(node).Upper();
+    return upper == "IN" || upper.StartsWith("VIN") || upper.StartsWith("INPUT");
+}
+
+static bool isOutputLikeNode(const svNode& node)
+{
+    const wxString upper = wxString(node).Upper();
+    return upper == "OUT" || upper.StartsWith("VOUT") || upper.StartsWith("OUTPUT");
+}
+
+static wxPoint getTerminalEscape(const svBaseDevice* dev, unsigned int nodeIdx)
+{
+    return dev->getGridPosition() +
+           dev->getRelativeGridNodePosition(nodeIdx) +
+           dev->getRelativeGridNodeDirection(nodeIdx);
+}
+
+static void alignTerminalEscape(svBaseDevice* dev, unsigned int nodeIdx,
+                                const wxPoint& desiredEscape)
+{
+    dev->setGridPosition(
+        desiredEscape -
+        dev->getRelativeGridNodePosition(nodeIdx) -
+        dev->getRelativeGridNodeDirection(nodeIdx));
+}
+
+static int orderlyBranchLaneOffset(unsigned int branch)
+{
+    // One grid is not enough once the rendered symbol, its horizontal
+    // annotation and any ground/power decoration are taken into account.
+    // Two grids is the nominal lane pitch; the collision test below can skip
+    // additional lanes when a wider label or neighboring branch needs it.
+    return (int)branch * 2;
+}
+
+struct svPlacementRect
+{
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+
+static void includePlacementPoint(svPlacementRect* rect, const wxPoint& pt)
+{
+    rect->left = std::min(rect->left, pt.x);
+    rect->right = std::max(rect->right, pt.x);
+    rect->top = std::min(rect->top, pt.y);
+    rect->bottom = std::max(rect->bottom, pt.y);
+}
+
+static svPlacementRect getPlacementRect(const svBaseDevice* dev)
+{
+    const wxPoint pos = dev->getGridPosition();
+    svPlacementRect rect;
+    rect.left = pos.x + dev->getLeftmostGridNodePosition();
+    rect.right = pos.x + dev->getRightmostGridNodePosition();
+    rect.top = pos.y + dev->getTopmostGridNodePosition();
+    rect.bottom = pos.y + dev->getBottommostGridNodePosition();
+
+    for (size_t nodeIdx=0; nodeIdx<dev->getNodesCount(); nodeIdx++)
+    {
+        const wxPoint node =
+            pos + dev->getRelativeGridNodePosition((unsigned int)nodeIdx);
+        includePlacementPoint(&rect, node);
+
+        const wxPoint direction =
+            dev->getRelativeGridNodeDirection((unsigned int)nodeIdx);
+        if (dev->getNode((unsigned int)nodeIdx) == svGroundNode)
+        {
+            // Ground is drawn after placement: one complete grid stub followed
+            // by the symbol itself. Reserving the ground origin is enough at
+            // grid resolution; the art itself is less than one grid tall/wide.
+            includePlacementPoint(&rect, node + direction);
+        }
+        else if (isPowerNode(dev->getNode((unsigned int)nodeIdx)))
+        {
+            // Supply terminals receive an outward global-rail marker and text.
+            includePlacementPoint(&rect, node + direction);
+        }
+    }
+
+    if (dev->getSPICEid() == 0)
+    {
+        // External pins report a zero-sized logical box even though the pin
+        // circle/stem is visible. Reserve one grid around the anchor. Pin text
+        // is kept clear by placing pins outside the core, below.
+        rect.left -= 1;
+        rect.right += 1;
+        rect.top -= 1;
+        rect.bottom += 1;
+    }
+
+    return rect;
+}
+
+static svPlacementRect getBodyPlacementRect(const svBaseDevice* dev)
+{
+    const wxPoint pos = dev->getGridPosition();
+    svPlacementRect rect;
+    rect.left = pos.x + dev->getLeftmostGridNodePosition();
+    rect.right = pos.x + dev->getRightmostGridNodePosition();
+    rect.top = pos.y + dev->getTopmostGridNodePosition();
+    rect.bottom = pos.y + dev->getBottommostGridNodePosition();
+    return rect;
+}
+
+static bool gridSegmentIntersectsPlacementRect(
+    const wxPoint& from,
+    const wxPoint& to,
+    const svPlacementRect& rect)
+{
+    if (from.x == to.x)
+    {
+        return from.x >= rect.left && from.x <= rect.right &&
+               std::max(from.y, to.y) >= rect.top &&
+               std::min(from.y, to.y) <= rect.bottom;
+    }
+    if (from.y == to.y)
+    {
+        return from.y >= rect.top && from.y <= rect.bottom &&
+               std::max(from.x, to.x) >= rect.left &&
+               std::min(from.x, to.x) <= rect.right;
+    }
+    return false;
+}
+
+static bool terminalLeadHitsDeviceBody(const svBaseDevice* from,
+                                       const svBaseDevice* body)
+{
+    const svPlacementRect bodyRect = getBodyPlacementRect(body);
+    for (size_t nodeIdx=0; nodeIdx<from->getNodesCount(); nodeIdx++)
+    {
+        const wxPoint node =
+            from->getGridPosition() +
+            from->getRelativeGridNodePosition((unsigned int)nodeIdx);
+        const wxPoint escape =
+            node + from->getRelativeGridNodeDirection((unsigned int)nodeIdx);
+        if (gridSegmentIntersectsPlacementRect(node, escape, bodyRect))
+            return true;
+    }
+    return false;
+}
+
+static bool gridSegmentContainsGridPoint(const wxPoint& from,
+                                         const wxPoint& to,
+                                         const wxPoint& point)
+{
+    if (from.x == to.x)
+    {
+        return point.x == from.x &&
+               point.y >= std::min(from.y, to.y) &&
+               point.y <= std::max(from.y, to.y);
+    }
+    if (from.y == to.y)
+    {
+        return point.y == from.y &&
+               point.x >= std::min(from.x, to.x) &&
+               point.x <= std::max(from.x, to.x);
+    }
+    return false;
+}
+
+static bool terminalLeadHitsGroundOrigin(const svBaseDevice* from,
+                                         const svBaseDevice* groundOwner)
+{
+    std::vector<wxPoint> groundOrigins;
+    for (size_t groundIdx=0; groundIdx<groundOwner->getNodesCount(); groundIdx++)
+    {
+        if (groundOwner->getNode((unsigned int)groundIdx) != svGroundNode)
+            continue;
+
+        const wxPoint node =
+            groundOwner->getGridPosition() +
+            groundOwner->getRelativeGridNodePosition((unsigned int)groundIdx);
+        groundOrigins.push_back(
+            node + groundOwner->getRelativeGridNodeDirection(
+                (unsigned int)groundIdx));
+    }
+
+    if (groundOrigins.empty())
+        return false;
+
+    for (size_t nodeIdx=0; nodeIdx<from->getNodesCount(); nodeIdx++)
+    {
+        const wxPoint node =
+            from->getGridPosition() +
+            from->getRelativeGridNodePosition((unsigned int)nodeIdx);
+        const wxPoint escape =
+            node + from->getRelativeGridNodeDirection((unsigned int)nodeIdx);
+        for (size_t i=0; i<groundOrigins.size(); i++)
+        {
+            if (gridSegmentContainsGridPoint(node, escape, groundOrigins[i]))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool placementRectsOverlap(const svPlacementRect& a,
+                                  const svPlacementRect& b)
+{
+    return a.left <= b.right && a.right >= b.left &&
+           a.top <= b.bottom && a.bottom >= b.top;
+}
+
+//! Returns the area (in grid units) used by the text of the given device;
+//! see svBaseDevice::drawWithDesc().
+static wxRect2DDouble getTextRect(const svBaseDevice* dev)
+{
+    // the real size depends on the font: this is an approximation
+    const double height = 1;
+    const double width = 0.19 * std::max(dev->getReference().size(), dev->getDescription().size());
+
+    const wxPoint pos = dev->getGridPosition();
+    const double left = pos.x + dev->getLeftmostGridNodePosition(),
+                 right = pos.x + dev->getRightmostGridNodePosition(),
+                 top = pos.y + dev->getTopmostGridNodePosition(),
+                 bottom = pos.y + dev->getBottommostGridNodePosition();
+    if (bottom - top >= right - left)
+        return wxRect2DDouble(right + 0.3, (top+bottom-height)/2, width, height);
+    return wxRect2DDouble((left+right-width)/2, top - 0.3 - height, width, height);
+}
+
+//! Returns true if the text of the first device is over the second device or over its text.
+static bool textConflicts(const svBaseDevice* a, const svBaseDevice* b)
+{
+    if (a->getSPICEid() == 0)
+        return false;
+
+    const wxRect2DDouble text = getTextRect(a);
+    if (b->getSPICEid() != 0 && text.Intersects(getTextRect(b)))
+        return true;
+
+    const svPlacementRect rc = getPlacementRect(b);
+    return text.Intersects(wxRect2DDouble(rc.left - 0.25, rc.top - 0.25,
+                                          rc.right - rc.left + 0.5, rc.bottom - rc.top + 0.5));
+}
+
+static bool placementConflicts(size_t deviceIdx,
+                               const svBaseDeviceArray& devices,
+                               const std::vector<bool>& placed)
+{
+    const svPlacementRect candidate = getPlacementRect(devices[deviceIdx]);
+    for (size_t i=0; i<devices.size(); i++)
+    {
+        if (i == deviceIdx || !placed[i])
+            continue;
+        if (placementRectsOverlap(candidate, getPlacementRect(devices[i])))
+            return true;
+        if (textConflicts(devices[deviceIdx], devices[i]) || textConflicts(devices[i], devices[deviceIdx]))
+            return true;
+        if (terminalLeadHitsDeviceBody(devices[deviceIdx], devices[i]) ||
+            terminalLeadHitsDeviceBody(devices[i], devices[deviceIdx]))
+            return true;
+        if (terminalLeadHitsGroundOrigin(devices[deviceIdx], devices[i]) ||
+            terminalLeadHitsGroundOrigin(devices[i], devices[deviceIdx]))
+            return true;
+    }
+    return false;
+}
+
+//! Places a device connected to the ground or to a power supply in the free position closest to
+//! the given point, which is where its other pin has to be connected.
+//! The device is moved only sideways or in the given vertical direction (1 = down, -1 = up).
+static bool placeNearAnchor(size_t deviceIdx, unsigned int nodeIdx, const wxPoint& anchor, int direction,
+                            const svBaseDeviceArray& devices, const std::vector<bool>& placed)
+{
+    const int MAX_DISTANCE = 40;
+    for (int distance=0; distance<=MAX_DISTANCE; distance++)
+        for (int dx=distance; dx>=0; dx--)
+        {
+            const int dy = distance - dx;
+            for (int side=1; side>=-1; side-=2)
+            {
+                alignTerminalEscape(devices[deviceIdx], nodeIdx, anchor + wxPoint(side*dx, direction*dy));
+                if (!placementConflicts(deviceIdx, devices, placed))
+                    return true;
+            }
+        }
+    return false;
+}
+
+static bool getOccupiedPlacementBounds(const svBaseDeviceArray& devices,
+                                       const std::vector<bool>& placed,
+                                       svPlacementRect* bounds)
+{
+    bool haveBounds = false;
+    for (size_t i=0; i<devices.size(); i++)
+    {
+        if (!placed[i])
+            continue;
+
+        const svPlacementRect rect = getPlacementRect(devices[i]);
+        if (!haveBounds)
+        {
+            *bounds = rect;
+            haveBounds = true;
+        }
+        else
+        {
+            bounds->left = std::min(bounds->left, rect.left);
+            bounds->right = std::max(bounds->right, rect.right);
+            bounds->top = std::min(bounds->top, rect.top);
+            bounds->bottom = std::max(bounds->bottom, rect.bottom);
+        }
+    }
+    return haveBounds;
+}
+
+static void choosePreferredRotation(svBaseDevice* dev)
+{
+    const char kind = dev->getSPICEid();
+    if (kind == 'Q' || kind == 'M' || kind == 'J')
+    {
+        dev->setRotation(SVR_0);
+        return;
+    }
+
+    if (dev->getNodesCount() != 2)
+        return;
+
+    const bool firstGround = dev->getNode(0) == svGroundNode;
+    const bool secondGround = dev->getNode(1) == svGroundNode;
+    const bool firstPower = isPowerNode(dev->getNode(0));
+    const bool secondPower = isPowerNode(dev->getNode(1));
+
+    if (firstGround)
+        dev->setRotation(SVR_180);
+    else if (secondGround || firstPower)
+        dev->setRotation(SVR_0);
+    else if (secondPower)
+        dev->setRotation(SVR_180);
+    else
+        dev->setRotation(SVR_270);
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
 // svCircuit
 // ----------------------------------------------------------------------------
+
+svCircuit::svCircuit(const std::string& name)
+{
+    m_name = name;
+}
+
+svCircuit::svCircuit(const svCircuit& tocopy)
+{
+    assign(tocopy);
+}
+
+svCircuit::~svCircuit()
+{
+    release();
+}
 
 void svCircuit::addExternalNode(const svNode& extNode)
 { 
@@ -321,8 +740,8 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
         wxString comp_name = arr[0];
         arr.erase(arr.begin());
 
-        // intercept some "special" SPICE statements
-        if (comp_name.Upper() == ".MODEL")
+        // these statements (.MODEL, .PARAM, .TRAN, etc) do not describe devices
+        if (comp_name.StartsWith("."))
             continue;
 
         // first letter of the component identifies it:
@@ -434,6 +853,32 @@ svUGraph svCircuit::buildGraph() const
     return ug;
 }
 
+static bool isFullyRouted(const svNetRouteArray& nets)
+{
+    for (size_t i=0; i<nets.size(); i++)
+        if (!nets[i].unrouted.empty())
+            return false;
+    return true;
+}
+
+const svNetRouteArray& svCircuit::getRoutes() const
+{
+    std::vector<int> positions;
+    for (size_t i=0; i<m_devices.size(); i++)
+    {
+        positions.push_back(m_devices[i]->getGridPosition().x);
+        positions.push_back(m_devices[i]->getGridPosition().y);
+        positions.push_back(m_devices[i]->getRotation());
+    }
+
+    if (positions != m_routedPositions)
+    {
+        m_routes = routeNets(m_devices);
+        m_routedPositions = positions;
+    }
+    return m_routes;
+}
+
 const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
 {
     m_bb = wxRect(0,0,0,0);
@@ -445,34 +890,485 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
     {
     case SVPA_PLACE_NON_OVERLAPPED:
         {
-            wxPoint lastPt;
+            for (size_t i=0; i<m_devices.size(); i++)
+                choosePreferredRotation(m_devices[i]);
 
-            // first place all external pins in a row
-            std::vector<unsigned int> idx_external_pins;
-            for (unsigned int i=0; i<m_devices.size(); i++)
-                if (dynamic_cast<svExternalPin*>(m_devices[i]))
-                {
-                    idx_external_pins.push_back(i);
-                    m_devices[i]->setGridPosition(wxRealPoint(idx_external_pins.size(), 0));
-                }
+            std::vector<bool> placed(m_devices.size(), false);
+            std::map<svNode, wxPoint> netAnchors;
+            std::map<svNode, unsigned int> signalBranches;
 
-            // then place all other devices on a second row
-            lastPt.x = 1;
-            lastPt.y = 2;
-            for (unsigned int i=0; i<m_devices.size(); i++)
+            // Use transistors as the visual spine of the schematic. Their
+            // natural orientation already follows the usual collector/drain
+            // up, base/gate left, emitter/source down convention.
+            unsigned int transistorCount = 0;
+            for (size_t i=0; i<m_devices.size(); i++)
             {
-                if (std::find(idx_external_pins.begin(), idx_external_pins.end(), i) != idx_external_pins.end())
+                const char kind = m_devices[i]->getSPICEid();
+                if (kind != 'Q' && kind != 'M' && kind != 'J')
                     continue;
 
-                unsigned int w = m_devices[i]->getRightmostGridNodePosition() - 
-                                 m_devices[i]->getLeftmostGridNodePosition();
+                m_devices[i]->setGridPosition(
+                    wxPoint(10 + (int)transistorCount * 5, 4));
+                placed[i] = true;
+                transistorCount++;
 
-                unsigned int center_offset_w = m_devices[i]->getRelativeGridNodePosition(0).x -
-                                               m_devices[i]->getLeftmostGridNodePosition();
+                for (size_t nodeIdx=0; nodeIdx<m_devices[i]->getNodesCount(); nodeIdx++)
+                {
+                    const svNode& node = m_devices[i]->getNode(nodeIdx);
+                    if (node != svGroundNode &&
+                        netAnchors.find(node) == netAnchors.end())
+                    {
+                        netAnchors[node] = getTerminalEscape(m_devices[i], nodeIdx);
+                    }
+                }
+            }
 
-                m_devices[i]->setGridPosition(lastPt + wxPoint(center_offset_w, 0));
+            // Circuits without transistors still need a real topology seed.
+            // Prefer a grounded independent source, then a floating source,
+            // then the first ordinary two-terminal device. This keeps bridge
+            // and isolated-source circuits out of the fallback row.
+            if (netAnchors.empty())
+            {
+                const wxPoint seed(4, 5);
+                size_t seedDevice = m_devices.size();
 
-                lastPt.x += w+1;
+                for (size_t i=0; i<m_devices.size(); i++)
+                {
+                    if (m_devices[i]->getNodesCount() != 2)
+                        continue;
+                    if (m_devices[i]->getSPICEid() != 'V' &&
+                        m_devices[i]->getSPICEid() != 'I')
+                        continue;
+
+                    int nonGround = wxNOT_FOUND;
+                    if (m_devices[i]->getNode(0) == svGroundNode)
+                        nonGround = 1;
+                    else if (m_devices[i]->getNode(1) == svGroundNode)
+                        nonGround = 0;
+                    if (nonGround == wxNOT_FOUND)
+                        continue;
+
+                    alignTerminalEscape(m_devices[i], nonGround, seed);
+                    placed[i] = true;
+                    netAnchors[m_devices[i]->getNode(nonGround)] = seed;
+                    seedDevice = i;
+                    break;
+                }
+
+                if (seedDevice == m_devices.size())
+                {
+                    for (size_t i=0; i<m_devices.size(); i++)
+                    {
+                        if (m_devices[i]->getNodesCount() != 2)
+                            continue;
+                        if (m_devices[i]->getSPICEid() != 'V' &&
+                            m_devices[i]->getSPICEid() != 'I')
+                            continue;
+                        if (m_devices[i]->getNode(0) == svGroundNode ||
+                            m_devices[i]->getNode(1) == svGroundNode)
+                            continue;
+
+                        m_devices[i]->setRotation(SVR_270);
+                        alignTerminalEscape(m_devices[i], 0, seed);
+                        placed[i] = true;
+                        netAnchors[m_devices[i]->getNode(0)] =
+                            getTerminalEscape(m_devices[i], 0);
+                        netAnchors[m_devices[i]->getNode(1)] =
+                            getTerminalEscape(m_devices[i], 1);
+                        seedDevice = i;
+                        break;
+                    }
+                }
+
+                if (seedDevice == m_devices.size())
+                {
+                    for (size_t i=0; i<m_devices.size(); i++)
+                    {
+                        if (m_devices[i]->getNodesCount() != 2)
+                            continue;
+
+                        const bool firstGround =
+                            m_devices[i]->getNode(0) == svGroundNode;
+                        const bool secondGround =
+                            m_devices[i]->getNode(1) == svGroundNode;
+                        if (firstGround && secondGround)
+                            continue;
+
+                        if (!firstGround && !secondGround)
+                        {
+                            m_devices[i]->setRotation(SVR_270);
+                            alignTerminalEscape(m_devices[i], 0, seed);
+                            netAnchors[m_devices[i]->getNode(0)] =
+                                getTerminalEscape(m_devices[i], 0);
+                            netAnchors[m_devices[i]->getNode(1)] =
+                                getTerminalEscape(m_devices[i], 1);
+                        }
+                        else
+                        {
+                            const unsigned int nonGround = firstGround ? 1 : 0;
+                            alignTerminalEscape(m_devices[i], nonGround, seed);
+                            netAnchors[m_devices[i]->getNode(nonGround)] = seed;
+                        }
+
+                        placed[i] = true;
+                        break;
+                    }
+                }
+            }
+
+            // Attach pull-ups, collector loads, emitter resistors, bypass
+            // capacitors, etc. to already anchored signal nets.
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i] || m_devices[i]->getNodesCount() != 2)
+                    continue;
+
+                for (size_t nodeIdx=0; nodeIdx<2; nodeIdx++)
+                {
+                    const svNode& anchorNode = m_devices[i]->getNode(nodeIdx);
+                    const svNode& otherNode = m_devices[i]->getNode(1-nodeIdx);
+                    std::map<svNode, wxPoint>::const_iterator anchorIt =
+                        netAnchors.find(anchorNode);
+                    if (anchorIt == netAnchors.end())
+                        continue;
+
+                    if (otherNode == svGroundNode || isPowerNode(otherNode))
+                    {
+                        placed[i] = placeNearAnchor(i, nodeIdx, anchorIt->second,
+                                                    otherNode == svGroundNode ? 1 : -1, m_devices, placed);
+                        break;
+                    }
+                }
+            }
+
+            // Grow ordinary two-terminal signal paths left-to-right. Choose
+            // the rotation from the anchored terminal so the unanchored end
+            // always advances three grid steps to the right. Additional
+            // fan-out branches get orderly rows instead of stacking symbols.
+            bool progress = true;
+            while (progress)
+            {
+                progress = false;
+                for (size_t i=0; i<m_devices.size(); i++)
+                {
+                    if (placed[i] || m_devices[i]->getNodesCount() != 2)
+                        continue;
+                    if (m_devices[i]->getNode(0) == svGroundNode ||
+                        m_devices[i]->getNode(1) == svGroundNode)
+                        continue;
+                    if (isPowerNode(m_devices[i]->getNode(0)) ||
+                        isPowerNode(m_devices[i]->getNode(1)))
+                        continue;
+
+                    const std::map<svNode, wxPoint>::const_iterator firstAnchor =
+                        netAnchors.find(m_devices[i]->getNode(0));
+                    const std::map<svNode, wxPoint>::const_iterator secondAnchor =
+                        netAnchors.find(m_devices[i]->getNode(1));
+                    const bool firstKnown = firstAnchor != netAnchors.end();
+                    const bool secondKnown = secondAnchor != netAnchors.end();
+                    if (!firstKnown && !secondKnown)
+                        continue;
+
+                    unsigned int anchorIdx = 0;
+                    if (!firstKnown)
+                        anchorIdx = 1;
+                    else if (secondKnown && secondAnchor->second.x < firstAnchor->second.x)
+                        anchorIdx = 1;
+
+                    const unsigned int otherIdx = 1 - anchorIdx;
+                    const svNode& anchorNode = m_devices[i]->getNode(anchorIdx);
+                    const svNode& otherNode = m_devices[i]->getNode(otherIdx);
+                    const bool otherAlreadyKnown =
+                        netAnchors.find(otherNode) != netAnchors.end();
+
+                    // External signal names carry useful flow information.
+                    // Keep VIN/input nets toward the left edge and VOUT/output
+                    // nets toward the right, even when a passive happens to be
+                    // listed in reverse order in the SPICE deck.
+                    bool growRight = true;
+                    if (isOutputLikeNode(anchorNode) && !isOutputLikeNode(otherNode))
+                        growRight = false;
+                    else if (isInputLikeNode(otherNode) && !isInputLikeNode(anchorNode))
+                        growRight = false;
+                    else if (isInputLikeNode(anchorNode) || isOutputLikeNode(otherNode))
+                        growRight = true;
+
+                    if (growRight)
+                        m_devices[i]->setRotation(anchorIdx == 0 ? SVR_270 : SVR_90);
+                    else
+                        m_devices[i]->setRotation(anchorIdx == 0 ? SVR_90 : SVR_270);
+                    wxPoint desired = netAnchors.find(anchorNode)->second;
+
+                    if (!otherAlreadyKnown)
+                    {
+                        unsigned int& branch = signalBranches[anchorNode];
+                        bool clearLane = false;
+                        while (!clearLane)
+                        {
+                            desired = netAnchors.find(anchorNode)->second;
+                            desired.y += orderlyBranchLaneOffset(branch++);
+                            alignTerminalEscape(m_devices[i], anchorIdx, desired);
+
+                            const wxPoint candidateOther =
+                                getTerminalEscape(m_devices[i], otherIdx);
+                            clearLane = true;
+                            for (std::map<svNode, wxPoint>::const_iterator
+                                 it=netAnchors.begin(); it!=netAnchors.end(); ++it)
+                            {
+                                if (it->first != m_devices[i]->getNode(otherIdx) &&
+                                    it->second == candidateOther)
+                                {
+                                    clearLane = false;
+                                    break;
+                                }
+                            }
+                            if (clearLane && placementConflicts(i, m_devices, placed))
+                                clearLane = false;
+                        }
+                    }
+                    else
+                    {
+                        // This is a back-edge/feedback part: both nets already
+                        // exist, so dropping the component directly beside one
+                        // anchor stacks it on the forward path. Use the closest
+                        // free row above the anchor and route both nets to it later.
+                        svPlacementRect occupied;
+                        getOccupiedPlacementBounds(m_devices, placed, &occupied);
+                        const wxPoint anchor = netAnchors.find(anchorNode)->second;
+                        bool clearLane = false;
+                        for (int y=anchor.y-2; y>=occupied.top-4 && !clearLane; y--)
+                        {
+                            alignTerminalEscape(m_devices[i], anchorIdx, wxPoint(anchor.x, y));
+                            clearLane = !placementConflicts(i, m_devices, placed);
+                        }
+                        if (!clearLane)
+                            continue;
+                    }
+
+                    placed[i] = true;
+
+                    if (!otherAlreadyKnown)
+                        netAnchors[otherNode] =
+                            getTerminalEscape(m_devices[i], otherIdx);
+
+                    progress = true;
+                }
+            }
+
+            // Signal growth can reveal a node only after the first shunt pass.
+            // Give newly discovered nets the same orderly ground/rail branch
+            // treatment before falling back to the catch-all row. This is
+            // especially important for clamp/reference networks where a diode
+            // reaches VREF from a signal node discovered later in the chain.
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i] || m_devices[i]->getNodesCount() != 2)
+                    continue;
+
+                for (size_t nodeIdx=0; nodeIdx<2; nodeIdx++)
+                {
+                    const svNode& anchorNode = m_devices[i]->getNode(nodeIdx);
+                    const svNode& otherNode = m_devices[i]->getNode(1-nodeIdx);
+                    std::map<svNode, wxPoint>::const_iterator anchorIt =
+                        netAnchors.find(anchorNode);
+                    if (anchorIt == netAnchors.end())
+                        continue;
+                    if (otherNode != svGroundNode && !isPowerNode(otherNode))
+                        continue;
+
+                    placed[i] = placeNearAnchor(i, nodeIdx, anchorIt->second,
+                                                otherNode == svGroundNode ? 1 : -1, m_devices, placed);
+                    break;
+                }
+            }
+
+            // Place explicit .SUBCKT ports at the edge of the topology instead
+            // of dropping them into the fallback row. Input-like ports face
+            // inward from the left, output-like ports from the right; generic
+            // port names use their anchored position relative to the circuit.
+            int minAnchorX = INT_MAX;
+            int maxAnchorX = INT_MIN;
+            for (std::map<svNode, wxPoint>::const_iterator it=netAnchors.begin();
+                 it!=netAnchors.end(); ++it)
+            {
+                minAnchorX = std::min(minAnchorX, it->second.x);
+                maxAnchorX = std::max(maxAnchorX, it->second.x);
+            }
+            const int centerAnchorX =
+                minAnchorX <= maxAnchorX ? (minAnchorX + maxAnchorX) / 2 : 0;
+            svPlacementRect pinCoreBounds;
+            const bool havePinCoreBounds =
+                getOccupiedPlacementBounds(m_devices, placed, &pinCoreBounds);
+
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i] || m_devices[i]->getSPICEid() != 0 ||
+                    m_devices[i]->getNodesCount() != 1)
+                    continue;
+
+                const svNode& node = m_devices[i]->getNode(0);
+                std::map<svNode, wxPoint>::const_iterator anchorIt =
+                    netAnchors.find(node);
+                if (anchorIt == netAnchors.end())
+                    continue;
+
+                bool placeRight = isOutputLikeNode(node);
+                if (!placeRight && !isInputLikeNode(node))
+                    placeRight = anchorIt->second.x > centerAnchorX;
+
+                // SVR_270 puts the port body to the left and its wire outward
+                // direction to the right; SVR_90 mirrors that on the right.
+                // Put the visible pin beyond the occupied core rather than
+                // directly on top of the internal net anchor.
+                m_devices[i]->setRotation(placeRight ? SVR_90 : SVR_270);
+                bool foundClearLane = false;
+                for (unsigned int attempt=0; attempt<64; attempt++)
+                {
+                    wxPoint desired = anchorIt->second;
+                    const int edgeClearance = 2;
+                    if (havePinCoreBounds)
+                    {
+                        desired.x = placeRight
+                            ? std::max(anchorIt->second.x + edgeClearance,
+                                       pinCoreBounds.right + edgeClearance)
+                            : std::min(anchorIt->second.x - edgeClearance,
+                                       pinCoreBounds.left - edgeClearance);
+                    }
+                    else
+                    {
+                        desired.x += placeRight ? edgeClearance : -edgeClearance;
+                    }
+                    if (attempt > 0)
+                        desired.y += orderlyBranchLaneOffset(attempt);
+                    alignTerminalEscape(m_devices[i], 0, desired);
+                    if (!placementConflicts(i, m_devices, placed))
+                    {
+                        foundClearLane = true;
+                        break;
+                    }
+                }
+                if (foundClearLane)
+                    placed[i] = true;
+            }
+
+            // Now that input/output nets have anchors, attach their grounded
+            // sources and loads directly below those nodes.
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i] || m_devices[i]->getNodesCount() != 2)
+                    continue;
+
+                int signalIdx = wxNOT_FOUND;
+                if (m_devices[i]->getNode(0) == svGroundNode)
+                    signalIdx = 1;
+                else if (m_devices[i]->getNode(1) == svGroundNode)
+                    signalIdx = 0;
+
+                if (signalIdx == wxNOT_FOUND)
+                    continue;
+
+                const svNode& signalNode = m_devices[i]->getNode(signalIdx);
+                std::map<svNode, wxPoint>::const_iterator anchorIt =
+                    netAnchors.find(signalNode);
+                if (anchorIt == netAnchors.end() || isPowerNode(signalNode))
+                    continue;
+
+                placed[i] = placeNearAnchor(i, signalIdx, anchorIt->second, 1, m_devices, placed);
+            }
+
+            // Derive a compact location for grounded power sources from the
+            // rail-connected parts already on the page.
+            std::map<svNode, wxPoint> powerPlacement;
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (!placed[i])
+                    continue;
+
+                for (size_t nodeIdx=0; nodeIdx<m_devices[i]->getNodesCount(); nodeIdx++)
+                {
+                    const svNode& node = m_devices[i]->getNode(nodeIdx);
+                    if (!isPowerNode(node))
+                        continue;
+
+                    const wxPoint escape =
+                        getTerminalEscape(m_devices[i], nodeIdx);
+                    std::map<svNode, wxPoint>::iterator it =
+                        powerPlacement.find(node);
+                    if (it == powerPlacement.end())
+                        powerPlacement[node] = escape;
+                    else
+                    {
+                        it->second.x = std::min(it->second.x, escape.x);
+                        it->second.y = std::min(it->second.y, escape.y);
+                    }
+                }
+            }
+
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i] || m_devices[i]->getNodesCount() != 2)
+                    continue;
+
+                int powerIdx = wxNOT_FOUND;
+                if (isPowerNode(m_devices[i]->getNode(0)) &&
+                    m_devices[i]->getNode(1) == svGroundNode)
+                    powerIdx = 0;
+                else if (isPowerNode(m_devices[i]->getNode(1)) &&
+                         m_devices[i]->getNode(0) == svGroundNode)
+                    powerIdx = 1;
+
+                if (powerIdx == wxNOT_FOUND)
+                    continue;
+
+                const svNode& powerNode = m_devices[i]->getNode(powerIdx);
+                wxPoint desired(4, 1);
+                std::map<svNode, wxPoint>::const_iterator it =
+                    powerPlacement.find(powerNode);
+                if (it != powerPlacement.end())
+                    desired = wxPoint(it->second.x - 2, it->second.y);
+
+                bool foundClearLane = false;
+                for (unsigned int attempt=0; attempt<64; attempt++)
+                {
+                    wxPoint candidate = desired - wxPoint((int)attempt * 2, 0);
+                    alignTerminalEscape(m_devices[i], powerIdx, candidate);
+                    if (!placementConflicts(i, m_devices, placed))
+                    {
+                        desired = candidate;
+                        foundClearLane = true;
+                        break;
+                    }
+                }
+                if (foundClearLane)
+                {
+                    placed[i] = true;
+                    netAnchors[powerNode] = desired;
+                }
+            }
+
+            // Unusual unsupported topology falls back to a compact row below
+            // the main schematic instead of overlapping the primary drawing.
+            int fallbackX = 3;
+            const int fallbackY = 12 + (int)transistorCount * 2;
+            for (size_t i=0; i<m_devices.size(); i++)
+            {
+                if (placed[i])
+                    continue;
+
+                const int left = m_devices[i]->getLeftmostGridNodePosition();
+                const int right = m_devices[i]->getRightmostGridNodePosition();
+                int candidateX = fallbackX;
+                while (true)
+                {
+                    m_devices[i]->setGridPosition(
+                        wxPoint(candidateX-left, fallbackY));
+                    if (!placementConflicts(i, m_devices, placed))
+                        break;
+                    candidateX += 2;
+                }
+
+                placed[i] = true;
+                fallbackX = candidateX + std::max(3, right-left+3);
             }
         }
         break;
@@ -540,10 +1436,17 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
         offset.x = std::min(offset.x, pt.x + m_devices[i]->getLeftmostGridNodePosition());
         offset.y = std::min(offset.y, pt.y + m_devices[i]->getTopmostGridNodePosition());
     }
-    offset = wxPoint(2,2) + offset*(-1);
+
+    // keep some room for the wires, the ground symbols and the texts around the devices
+    offset = wxPoint(5,5) + offset*(-1);
 
     for (size_t i=0; i<m_devices.size(); i++)
         m_devices[i]->setGridPosition(m_devices[i]->getGridPosition() + offset);
+
+    // if there is not enough space for all the wires, then spread the devices
+    for (int i=0; i<2 && !isFullyRouted(getRoutes()); i++)
+        for (size_t j=0; j<m_devices.size(); j++)
+            m_devices[j]->setGridPosition(m_devices[j]->getGridPosition()*2);
 
     updateBoundingBox();
     return m_bb;
@@ -583,15 +1486,161 @@ void svCircuit::initGraphics(wxGraphicsContext*gc, unsigned int gridSize)
     drawLine(s_pathGround, wxRealPoint(-w*1/4,2*d), wxRealPoint(w*1/4,2*d));
 }
 
+// ----------------------------------------------------------------------------
+// drawing helpers
+// ----------------------------------------------------------------------------
+
+static double getGroundRotation(const wxPoint& direction)
+{
+    if (direction == wxPoint(-1, 0))
+        return M_PI / 2;
+    if (direction == wxPoint(0, -1))
+        return M_PI;
+    if (direction == wxPoint(1, 0))
+        return 3 * M_PI / 2;
+    return 0;
+}
+
+static void drawPowerNetMarker(wxGraphicsContext* gc,
+                               const svWireTerminal& terminal,
+                               const svNode& node,
+                               unsigned int gridSize)
+{
+    drawLine(gc, terminal.pos * gridSize, (terminal.pos + terminal.direction) * gridSize);
+
+    const wxRealPoint p = (terminal.pos + terminal.direction) * gridSize;
+    const wxRealPoint dir(terminal.direction.x, terminal.direction.y);
+    const wxRealPoint perpendicular(-terminal.direction.y, terminal.direction.x);
+    const double stemLength = gridSize * 0.34;
+    const double wingOffset = gridSize * 0.18;
+    const double wingBack = gridSize * 0.13;
+
+    const wxRealPoint apex(p.x + dir.x*stemLength,
+                           p.y + dir.y*stemLength);
+    const wxRealPoint wingCenter(p.x + dir.x*wingBack,
+                                 p.y + dir.y*wingBack);
+    const wxRealPoint wing1(wingCenter.x + perpendicular.x*wingOffset,
+                            wingCenter.y + perpendicular.y*wingOffset);
+    const wxRealPoint wing2(wingCenter.x - perpendicular.x*wingOffset,
+                            wingCenter.y - perpendicular.y*wingOffset);
+
+    drawLine(gc, p, apex);
+    drawLine(gc, apex, wing1);
+    drawLine(gc, apex, wing2);
+
+    const wxString label = wxString::FromUTF8(node.c_str()).Upper();
+    wxDouble textW = 0, textH = 0, descent = 0, leading = 0;
+    gc->GetTextExtent(label, &textW, &textH, &descent, &leading);
+
+    double x = apex.x - textW/2.0;
+    double y = apex.y - textH - 3;
+    if (terminal.direction == wxPoint(0, 1))
+        y = apex.y + 3;
+    else if (terminal.direction == wxPoint(-1, 0))
+    {
+        x = apex.x - textW - 4;
+        y = apex.y - textH/2.0;
+    }
+    else if (terminal.direction == wxPoint(1, 0))
+    {
+        x = apex.x + 4;
+        y = apex.y - textH/2.0;
+    }
+
+    gc->DrawText(label, x, y);
+}
+
+//! Draws a dot where three or more wires (or pins) of the same net are connected.
+static void drawJunctions(wxGraphicsContext* gc, const svNetRoute& net, unsigned int gridSize)
+{
+    std::map<wxPoint, int, svGridPointLess> connections;
+    for (svGridEdgeSet::const_iterator i=net.edges.begin(); i != net.edges.end(); i++)
+    {
+        connections[i->first]++;
+        connections[i->second]++;
+    }
+    for (size_t i=0; i<net.terminals.size(); i++)
+        connections[net.terminals[i].pos]++;
+
+    gc->SetBrush(*wxBLACK_BRUSH);
+    const double r = std::max(2.5, gridSize/12.0);
+    for (std::map<wxPoint, int, svGridPointLess>::const_iterator i=connections.begin(); i != connections.end(); i++)
+        if (i->second >= 3)
+            gc->DrawEllipse(i->first.x*(int)gridSize - r, i->first.y*(int)gridSize - r, 2*r, 2*r);
+}
+
+//! Writes the name of the net near one of its wires, if there's a place where it does not
+//! overlap the given obstacles; then adds the text to the obstacles.
+static void drawNetName(wxGraphicsContext* gc, const svNetRoute& net, unsigned int gridSize,
+                        std::vector<wxRect2DDouble>& obstacles)
+{
+    // the name is useful only if it was chosen by someone
+    if (wxString(net.node).IsNumber())
+        return;
+    for (size_t i=0; i<net.terminals.size(); i++)
+        if (net.terminals[i].externalPin)
+            return;     // the pin already shows the name
+
+    wxFont font = *wxSWISS_FONT;
+    if (font.GetPointSize() > 7)
+        font.SetPointSize(font.GetPointSize()-1);
+    gc->SetFont(font, wxColour(0, 0, 160));
+
+    wxDouble w = 0, h = 0;
+    gc->GetTextExtent(net.node, &w, &h);
+
+    // list the possible positions: above the horizontal wires, on the right of
+    // the vertical ones and near the pins
+    const double gap = 3;
+    std::vector<wxPoint2DDouble> positions;
+    for (svGridEdgeSet::const_iterator i=net.edges.begin(); i != net.edges.end(); i++)
+        if (i->first.y == i->second.y)
+        {
+            const double x = i->first.x*(double)gridSize, y = i->first.y*(double)gridSize;
+            positions.push_back(wxPoint2DDouble(x + gridSize*0.5 - w/2, y - h - gap));
+            positions.push_back(wxPoint2DDouble(x + gridSize - w/2, y - h - gap));
+        }
+    for (svGridEdgeSet::const_iterator i=net.edges.begin(); i != net.edges.end(); i++)
+        if (i->first.x == i->second.x)
+            positions.push_back(wxPoint2DDouble(i->first.x*(double)gridSize + gap,
+                                                (i->first.y+0.5)*gridSize - h/2));
+    for (size_t i=0; i<net.terminals.size(); i++)
+    {
+        const wxPoint pt = net.terminals[i].pos*gridSize;
+        positions.push_back(wxPoint2DDouble(pt.x + gap, pt.y - h - gap));
+        positions.push_back(wxPoint2DDouble(pt.x - w - gap, pt.y - h - gap));
+    }
+
+    for (size_t i=0; i<positions.size(); i++)
+    {
+        const wxRect2DDouble rc(positions[i].m_x, positions[i].m_y, w, h);
+        bool isFree = rc.m_x >= 0 && rc.m_y >= 0;
+        for (size_t j=0; j<obstacles.size() && isFree; j++)
+            isFree = !rc.Intersects(obstacles[j]);
+        if (isFree)
+        {
+            gc->DrawText(net.node, rc.m_x, rc.m_y);
+            obstacles.push_back(rc);
+            return;
+        }
+    }
+}
+
 void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedDevice) const
 {
+    // the areas where the names of the nets cannot be written
+    std::vector<wxRect2DDouble> obstacles;
+
     // draw all the devices
     wxPen normal(*wxBLACK, 2),
           selected(*wxRED, 2);
     gc->SetFont(*wxSWISS_FONT, *wxBLACK);
     for (size_t i=0; i<m_devices.size(); i++)
     {
-        m_devices[i]->drawWithDesc(gc, gridSize, selectedDevice == (int)i ? selected : normal);
+        obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, selectedDevice == (int)i ? selected : normal));
+
+        const wxRect body = m_devices[i]->getRealBoundingBox(gridSize);
+        obstacles.push_back(wxRect2DDouble(body.x, body.y, body.width, body.height));
 
 #if 0
         // draw the bounding box for each device
@@ -602,81 +1651,61 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
         gc->DrawRectangle(r.x, r.y, r.width, r.height);
 #endif
 
-        // decorate the nodes of this device
-        for (size_t j=0; j<m_devices[i]->getNodesCount(); j++)
+        // draw the markers for the ground and the power supplies
+        for (unsigned int j=0; j<m_devices[i]->getNodesCount(); j++)
         {
-            wxRealPoint nodePos = 
-                (m_devices[i]->getGridPosition() + m_devices[i]->getRelativeGridNodePosition(j))*gridSize;
+            const svNode& node = m_devices[i]->getNode(j);
+            svWireTerminal terminal;
+            terminal.pos = m_devices[i]->getGridPosition() + m_devices[i]->getRelativeGridNodePosition(j);
+            terminal.direction = m_devices[i]->getRelativeGridNodeDirection(j);
+            terminal.externalPin = false;
 
-            // reset the transformation matrix
-            wxGraphicsMatrix m = gc->CreateMatrix();
-            m.Translate(nodePos.x, nodePos.y);
-            gc->SetTransform(m);
-
-            if (m_devices[i]->getNode(j) == svGroundNode)
-                gc->StrokePath(s_pathGround);
-            else
-                gc->DrawText(m_devices[i]->getNode(j), 0, 0, 0);
-        }
-    }
-
-    // draw an "airwire" for each device node
-    const wxPen* origWirePens[] =
-    {
-        wxBLUE_PEN,
-        wxCYAN_PEN,
-        wxGREEN_PEN,
-        wxYELLOW_PEN,
-        wxGREY_PEN,
-        wxLIGHT_GREY_PEN,
-        wxMEDIUM_GREY_PEN,
-        wxRED_PEN
-    };
-
-    std::vector<wxPen> wirePens;
-    for (unsigned int i=0; i < WXSIZEOF(origWirePens); i++)
-    {
-        wirePens.push_back(wxPen(*origWirePens[i]));
-        wirePens.back().SetWidth(3);            // default wx pens are VERY THIN!!!
-    }
-
-    // reset transformation matrix:
-    gc->SetTransform(gc->CreateMatrix());
-
-    unsigned int idx = 0;
-    for (std::set<svNode>::const_iterator i=m_nodes.begin(); i != m_nodes.end(); i++)
-    {
-        if (*i != svGroundNode)
-        {
-            unsigned int penIdx = (idx++) % wirePens.size();
-            gc->SetPen(wirePens[penIdx]);
-
-            // TO-OPTIMIZE: we may scan the device list and then each device's node and 
-            //              put the device's node relative position in an array indexed by
-            //              the node's name (single pass on each device's node and we have
-            //              the data organized as we need).
-            std::vector<wxPoint> arrConnectedNodes = getDeviceNodesConnectedTo(*i);
-#if 0
-            for (size_t j=0; j<arrConnectedNodes.size(); j++)
-                for (size_t k=0; k<arrConnectedNodes.size(); k++)
-                    if (k != j)
-                        drawLine(gc, arrConnectedNodes[j]*gridSize, arrConnectedNodes[k]*gridSize);
-#elif 1
-            // TODO: we should find the spanning tree over the graph formed by the nodes in arrConnectedNodes
-            for (size_t j=1; j<arrConnectedNodes.size(); j++)
-                drawLine(gc, arrConnectedNodes[j-1]*gridSize, arrConnectedNodes[j]*gridSize);
-#else
-            for (size_t j=1; j<arrConnectedNodes.size(); j++)
+            gc->SetTransform(gc->CreateMatrix());   // reset the transformation matrix
+            gc->SetPen(selectedDevice == (int)i ? selected : normal);
+            if (node == svGroundNode)
             {
-                wxRealPoint tmppt(arrConnectedNodes[j]*gridSize);
+                const wxPoint pt = (terminal.pos + terminal.direction)*gridSize;
+                drawLine(gc, terminal.pos*gridSize, pt);
+                obstacles.push_back(wxRect2DDouble(pt.x - gridSize/3.0, pt.y - gridSize/3.0,
+                                                   gridSize/1.5, gridSize/1.5));
 
-                tmppt.x = arrConnectedNodes[j-1].x*gridSize;
-                drawLine(gc, arrConnectedNodes[j-1]*gridSize, tmppt);
-                drawLine(gc, tmppt, arrConnectedNodes[j]*gridSize);
+                wxGraphicsMatrix m = gc->CreateMatrix();
+                m.Translate(pt.x, pt.y);
+                m.Rotate(getGroundRotation(terminal.direction));
+                gc->SetTransform(m);
+                gc->StrokePath(s_pathGround);
             }
-#endif
+            else if (isPowerNode(node))
+            {
+                gc->SetFont(*wxSWISS_FONT, *wxBLACK);
+                drawPowerNetMarker(gc, terminal, node, gridSize);
+            }
         }
     }
+
+    // draw the wires
+    gc->SetTransform(gc->CreateMatrix());
+    const wxPen airwire(*wxRED, 1, wxPENSTYLE_SHORT_DASH);
+    const svNetRouteArray& nets = getRoutes();
+    for (size_t i=0; i<nets.size(); i++)
+    {
+        gc->SetPen(normal);
+        for (svGridEdgeSet::const_iterator e=nets[i].edges.begin(); e != nets[i].edges.end(); e++)
+            drawLine(gc, e->first*gridSize, e->second*gridSize);
+        for (svGridEdgeSet::const_iterator e=nets[i].edges.begin(); e != nets[i].edges.end(); e++)
+            obstacles.push_back(wxRect2DDouble(e->first.x*(double)gridSize - 1, e->first.y*(double)gridSize - 1,
+                                               (e->second.x - e->first.x)*(double)gridSize + 2,
+                                               (e->second.y - e->first.y)*(double)gridSize + 2));
+        drawJunctions(gc, nets[i], gridSize);
+
+        // these can appear when the devices are moved too close to each other
+        gc->SetPen(airwire);
+        for (size_t j=0; j<nets[i].unrouted.size(); j++)
+            drawLine(gc, nets[i].unrouted[j].first*gridSize, nets[i].unrouted[j].second*gridSize);
+    }
+
+    for (size_t i=0; i<nets.size(); i++)
+        drawNetName(gc, nets[i], gridSize, obstacles);
 }
 
 std::vector<wxPoint> svCircuit::getDeviceNodesConnectedTo(const svNode& node) const

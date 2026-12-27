@@ -30,6 +30,7 @@
 #include <boost/serialization/set.hpp>
 #include <boost/serialization/vector.hpp>
 #include <boost/serialization/base_object.hpp>
+#include <boost/serialization/version.hpp>
 
 // ----------------------------------------------------------------------------
 // typedefs & enums
@@ -37,6 +38,7 @@
 
 class svBaseDevice;
 class svCircuit;
+struct svNetRoute;
 
 typedef boost::adjacency_matrix<boost::undirectedS> svUGraph;
 typedef std::string svNode;
@@ -180,6 +182,11 @@ class svCircuit
     //! Each device has two or more nodes connected with the elements of the m_nodes array.
     std::vector<svBaseDevice*> m_devices;
 
+    //! The wires computed by the last call to getRoutes() and the position of the
+    //! devices at that time.
+    mutable std::vector<svNetRoute> m_routes;
+    mutable std::vector<int> m_routedPositions;
+
     //! The ground symbol.
     static wxGraphicsPath s_pathGround;
 
@@ -219,18 +226,10 @@ private:     // serialization functions
     }
 
 public:
-    svCircuit(const std::string& name = "") 
-        { m_name = name; }
-
-    svCircuit(const svCircuit& tocopy) 
-    {
-        assign(tocopy);
-    }
-
-    ~svCircuit()
-    {
-        release();
-    }
+    // NOTE: these are not inline because svNetRoute is an incomplete type here
+    svCircuit(const std::string& name = "");
+    svCircuit(const svCircuit& tocopy);
+    ~svCircuit();
 
     svCircuit& operator=(const svCircuit& value)
     {
@@ -276,6 +275,9 @@ public:     // misc functions
     //! Updates the devices' positions (in the virtual grid) using the 
     //! specified algorithm. Returns the bounding box of the circuit.
     const wxRect& placeDevices(svPlaceAlgorithm ag);
+
+    //! Returns the wires which connect the devices in their current position.
+    const std::vector<svNetRoute>& getRoutes() const;
 
 public:     // drawing functions
 
@@ -324,11 +326,14 @@ class svParserSPICE
 public:
     svParserSPICE() {}
     
-    //! Loads a SPICE netlist and returns the array of parsed subcircuits.
+    //! Loads a SPICE netlist; see parse().
     bool load(svCircuitArray& ret, const std::string& filename);
 
-    //! Parses the text of a SPICE netlist and returns the array of parsed subcircuits.
-    bool parse(svCircuitArray& ret, const wxString& netlist);
+    //! Parses the text of a SPICE netlist and returns its circuits.
+    //! If there are statements outside the .SUBCKT blocks (and these are not just some leftovers,
+    //! i.e. there are no .SUBCKT blocks or there is the .END statement), then only the
+    //! top-level circuit is returned, with the given name. Otherwise returns all the subcircuits.
+    bool parse(svCircuitArray& ret, const wxString& netlist, const wxString& name = "netlist");
 };
 
 
