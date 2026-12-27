@@ -430,6 +430,15 @@ private:
 };
 
 // the window displaying the schematic
+//! Where the user put a device.
+struct svPlacement
+{
+    wxPoint pos;
+    svRotation rotation = SVR_0;
+
+    bool operator==(const svPlacement&) const = default;
+};
+
 class SpiceViewerCanvas: public wxWindow
 {
 public:
@@ -470,6 +479,16 @@ public:
     void SetCommandHandler(std::function<void(svCommand)> handler)
         { m_commandHandler = std::move(handler); }
 
+    //! Sets the function called after the user moved or rotated a device, given by its index.
+    void SetMoveHandler(std::function<void(size_t, const svPlacement&, const svPlacement&)> handler)
+        { m_moveHandler = std::move(handler); }
+
+    //! Moves a device and makes sure that it's visible.
+    void PlaceDevice(size_t idx, const svPlacement& placement);
+
+    //! Ends any operation with the mouse.
+    void StopDragging();
+
 private:        // event handlers
     void OnPaint(wxPaintEvent &event);
     void OnSize(wxSizeEvent &event);
@@ -486,6 +505,7 @@ private:        // event handlers
 private:        // misc vars
     std::function<void(const wxString&)> m_subcircuitHandler;
     std::function<void(svCommand)> m_commandHandler;
+    std::function<void(size_t, const svPlacement&, const svPlacement&)> m_moveHandler;
     svSettings m_settings;
     svCircuit m_ckt;
     wxPen m_gridPen;
@@ -518,15 +538,13 @@ private:        // vars for dragging
     svBaseDevice* m_pDraggedDev = nullptr;
     wxPoint m_ptDraggedDevOffset; // in pixel coords
     int m_idxDraggedDev = wxNOT_FOUND;
+    svPlacement m_dragStart;        // where the dragged device was
     bool m_panning = false;
     wxPoint m_lastPanPoint;
 
     //! Moves the dragged device to the given grid position or to the closest valid one.
     void MoveDraggedDevice(const wxPoint& gridPt);
     void StartPanning(const wxPoint& pt);
-
-    //! Ends any operation with the mouse.
-    void StopDragging();
 };
 
 // dialog where the user can paste (or type) the text of a SPICE netlist
@@ -577,6 +595,9 @@ private:
     void SaveCurrentCircuit();
     bool IsFlat() const;            //!< Is the current circuit shown with the contents of its subcircuits?
 
+    //! Reverts the last change, or repeats the last reverted one.
+    void UndoRedo(bool undo);
+
     void Execute(svCommand command);
     void SetSettings(const svSettings& settings);
     void OnKey(wxKeyEvent& event);
@@ -590,6 +611,16 @@ private:
     std::vector<wxTreeItemId> m_treeItems;      // one for each item of the hierarchy
     std::vector<int> m_history;     // the items shown before the current one
     int m_current = wxNOT_FOUND;    // the current item of the hierarchy
+
+    struct Move
+    {
+        int item;                   // of the hierarchy
+        bool flat;
+        size_t device;
+        svPlacement from, to;
+    };
+    std::vector<Move> m_moves;      // all the changes made by the user, in any circuit
+    size_t m_movesDone = 0;         // the next ones were reverted
 
     wxAuiManager m_panels;
     wxTreeCtrl* m_tree = nullptr;
@@ -766,6 +797,17 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
 
         // TODO: export routine for gEDA: http://geda.seul.org/wiki/geda:file_format_spec
 
+    auto *editMenu = new wxMenu;
+    for (const svCommand command : { svCommand::Undo, svCommand::Redo })
+    {
+        const int id = SpiceViewer_FirstCommand + int(command);
+        editMenu->Append(id, getCommandInfo(command).description);
+        Bind(wxEVT_MENU, [this, command](wxCommandEvent&) { Execute(command); }, id);
+        Bind(wxEVT_UPDATE_UI, [this, command](wxUpdateUIEvent& event) {
+            event.Enable(command == svCommand::Undo ? m_movesDone > 0 : m_movesDone < m_moves.size());
+        }, id);
+    }
+
     // the keys are not shown here because they would become fixed: see OnKey()
     auto *viewMenu = new wxMenu;
     for (const svCommand command : { svCommand::ZoomIn, svCommand::ZoomOut, svCommand::ActualSize, svCommand::ResetView,
@@ -796,6 +838,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     // now append the freshly created menu to the menu bar...
     auto *menuBar = new wxMenuBar();
     menuBar->Append(fileMenu, "&File");
+    menuBar->Append(editMenu, "&Edit");
     menuBar->Append(viewMenu, "&View");
     menuBar->Append(helpMenu, "&Help");
 
@@ -812,6 +855,11 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     m_settings = svSettings::load(*wxConfigBase::Get());
     m_canvas = new SpiceViewerCanvas(this, m_settings);
     m_canvas->SetCommandHandler([this](svCommand command) { Execute(command); });
+    m_canvas->SetMoveHandler([this](size_t device, const svPlacement& from, const svPlacement& to) {
+        m_moves.resize(m_movesDone);
+        m_moves.push_back({ m_current, IsFlat(), device, from, to });
+        m_movesDone++;
+    });
     m_canvas->SetSubcircuitHandler([this](const wxString& instance) {
         const auto it = std::ranges::find_if(m_hierarchy, [&](const svHierarchyItem& item) {
             return item.parent == m_current && instance == wxString(item.instance);
@@ -914,9 +962,26 @@ void SpiceViewerFrame::Execute(svCommand command)
         m_preferences->Show();
         m_preferences->Raise();
         return;
+    case svCommand::Undo:        return UndoRedo(true);
+    case svCommand::Redo:        return UndoRedo(false);
     case svCommand::COUNT:
         break;
     }
+}
+
+void SpiceViewerFrame::UndoRedo(bool undo)
+{
+    m_canvas->StopDragging();       // this can add another change
+    if (undo ? m_movesDone == 0 : m_movesDone == m_moves.size())
+        return;
+    const Move move = m_moves[undo ? --m_movesDone : m_movesDone++];
+
+    // show the circuit which is going to change; the instances of a subcircuit share the same one
+    if (m_hierarchy[m_current].circuit != m_hierarchy[move.item].circuit)
+        ShowCircuit(move.item);
+    if (IsFlat() != move.flat)
+        Execute(svCommand::ToggleFlat);
+    m_canvas->PlaceDevice(move.device, undo ? move.from : move.to);
 }
 
 void SpiceViewerFrame::OnKey(wxKeyEvent& event)
@@ -987,6 +1052,10 @@ bool SpiceViewerFrame::ShowParsedNetlist(svCircuitArray& subcktArray)
 
 void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing)
 {
+    m_canvas->StopDragging();
+    m_moves.clear();
+    m_movesDone = 0;
+
     m_circuits = circuits;
     m_placed.assign(circuits.size(), placed);
     m_firstMissing = circuits.size() - missing;
@@ -1041,6 +1110,7 @@ void SpiceViewerFrame::SaveCurrentCircuit()
 {
     if (m_current == wxNOT_FOUND)
         return;
+    m_canvas->StopDragging();
 
     // the user may have moved some devices
     const size_t idx = m_hierarchy[m_current].circuit;
@@ -1415,6 +1485,7 @@ void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
     // the device we're dragging:
     m_pDraggedDev = m_ckt.getDevices().at(idx);
     m_idxDraggedDev = idx;
+    m_dragStart = { m_pDraggedDev->getGridPosition(), m_pDraggedDev->getRotation() };
     m_ckt.setFastRouting(true);
     if (!HasCapture())
         CaptureMouse();
@@ -1483,11 +1554,32 @@ void SpiceViewerCanvas::StopDragging()
     if (m_panning)
         SetCursor(wxCURSOR_CROSS);
 
-    m_pDraggedDev = nullptr;
-    m_idxDraggedDev = wxNOT_FOUND;
+    const int idx = std::exchange(m_idxDraggedDev, wxNOT_FOUND);
+    const auto* device = std::exchange(m_pDraggedDev, nullptr);
     m_panning = false;
     m_pressed.reset();
     m_ckt.setFastRouting(false);
+    Refresh();
+
+    if (device && m_moveHandler)
+        if (const svPlacement end = { device->getGridPosition(), device->getRotation() }; end != m_dragStart)
+            m_moveHandler(idx, m_dragStart, end);
+}
+
+void SpiceViewerCanvas::PlaceDevice(size_t idx, const svPlacement& placement)
+{
+    StopDragging();
+
+    svBaseDevice* device = m_ckt.getDevices().at(idx);
+    device->setRotation(placement.rotation);
+    device->setGridPosition(placement.pos);
+    m_ckt.updateBoundingBox();
+    m_automaticView = false;
+
+    const wxPoint center = wxPoint(device->getGridCenterPoint()*m_gridSize) + m_offset;
+    const wxSize size = GetClientSize();
+    if (!wxRect(size).Contains(center))
+        Pan(wxPoint(size.x/2, size.y/2) - center);
     Refresh();
 }
 

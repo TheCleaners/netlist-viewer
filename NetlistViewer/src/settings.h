@@ -20,7 +20,7 @@ enum class svCommand
 {
     ZoomIn, ZoomOut, ResetView, ActualSize,
     PanLeft, PanRight, PanUp, PanDown,
-    ToggleGrid, ToggleFlat, Up, Back, OpenNetlist, Preferences,
+    ToggleGrid, ToggleFlat, Up, Back, OpenNetlist, Preferences, Undo, Redo,
     COUNT
 };
 

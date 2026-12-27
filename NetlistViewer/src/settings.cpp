@@ -30,7 +30,9 @@ constexpr std::array<svCommandInfo, SV_COMMAND_COUNT> COMMANDS =
     { "Up",          "Up to the parent circuit", "Backspace" },
     { "Back",        "Back to the previous circuit", "Alt+Left" },
     { "OpenNetlist", "Open a netlist",          "Ctrl+O" },
-    { "Preferences", "Preferences",             "Ctrl+," }
+    { "Preferences", "Preferences",             "Ctrl+," },
+    { "Undo",        "Undo",                    "Ctrl+Z" },
+    { "Redo",        "Redo",                    "Ctrl+Shift+Z" }
 }};
 
 constexpr std::array<std::pair<int, const char*>, 12> KEY_NAMES =
