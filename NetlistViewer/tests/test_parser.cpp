@@ -5,7 +5,9 @@
 
 #include <wx/wx.h>
 #include <wx/ffile.h>
+#include <wx/fileconf.h>
 #include <wx/filename.h>
+#include <wx/sstream.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,6 +24,8 @@
 #include "devices.h"
 #include "router.h"
 #include "ltspice.h"
+#include "settings.h"
+#include "viewbuttons.h"
 
 static int g_failures = 0;
 
@@ -272,18 +276,26 @@ static void testTopLevel()
     CHECK(parser.parse(arr, "* title\nRload a 0 1k\n.subckt x a b\nR1 a b 1k\nR2 a b 1k\n.ends\n.end"));
     CHECK(arr.size() == 2 && arr[0].getDevices().size() == 1 && arr[1].getDevices().size() == 4);
     CHECK(findCircuit(arr, "X") == 1 && findCircuit(arr, "y") == wxNOT_FOUND);
-    CHECK(getMainCircuit(arr) == 0);        // the subcircuit isn't used
 
-    // show the subcircuit when the top-level circuit is only a small one around it
-    const wxString amp = "\n.subckt AMP a b\nR1 a b 1k\nR2 a b 1k\nR3 a b 1k\n.ends\n.end";
+    // the hierarchy of the circuits, whatever the order of the definitions
     arr.clear();
-    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 amp" + amp) && getMainCircuit(arr) == 1);
+    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 amp\nX2 a 0 AMP\nX3 a b c other\n.subckt inner a\nR1 a 0 1\n.ends\n"
+                            ".subckt amp a b\nX9 a inner\n.ends\n.subckt unused a\nR1 a 0 1\n.ends\n.end"));
+    CHECK(arr.size() == 4);
+    CHECK(addMissingSubcircuits(arr) == 1 && arr.size() == 5);
+    CHECK(arr.back().getName() == "other" && arr.back().getDevices().size() == 3);
+    arr.back().placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    CHECK(addMissingSubcircuits(arr) == 0);
+    std::string tree;
+    for (const auto& [circuit, instance, parent] : buildHierarchy(arr))
+        tree += instance + ":" + arr[circuit].getName() + "<" + std::to_string(parent) + " ";
+    CHECK(tree == ":test<-1 X1:amp<0 X9:inner<1 X2:amp<0 X9:inner<3 X3:other<0 :unused<-1 " ||
+          tree == ":netlist<-1 X1:amp<0 X9:inner<1 X2:amp<0 X9:inner<3 X3:other<0 :unused<-1 ");
+
+    // circuits which contain themselves
     arr.clear();
-    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 amp\nX2 a 0 amp" + amp) && getMainCircuit(arr) == 0);
-    arr.clear();
-    CHECK(parser.parse(arr, "V1 a 0 1\nR1 a 0 1\nR2 a 0 1\nX1 a 0 amp" + amp) && getMainCircuit(arr) == 0);
-    arr.clear();
-    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 other" + amp) && getMainCircuit(arr) == 0);
+    CHECK(parser.parse(arr, ".subckt a x\nX1 x b\n.ends\n.subckt b x\nX1 x a\nX2 x b\n.ends"));
+    CHECK(buildHierarchy(arr).size() == 2);
 
     // a subcircuit which is not valid must not hide the rest
     {
@@ -713,6 +725,66 @@ static void testLTspice()
     wxFileName::Rmdir(folder);
 }
 
+static void testSettings()
+{
+    for (const char* text : { "+", "-", "A", "Ctrl+,", "Ctrl+Shift+Alt+Home", "F12", "Ctrl++", "Space", "Alt+Left" })
+    {
+        const auto key = svKey::fromString(text);
+        CHECK(key && key->toString() == text);
+    }
+    CHECK(svKey::fromString("ctrl+g") == (svKey{ 'G', wxMOD_CONTROL }));
+    for (const char* text : { "", "Ctrl+", "F99", "Foo", "Ctrl+Foo" })
+        CHECK(!svKey::fromString(text));
+
+    const auto fromEvent = [](int code, int modifiers) {
+        wxKeyEvent event(wxEVT_CHAR_HOOK);
+        event.m_keyCode = code;
+        event.SetControlDown(modifiers & wxMOD_CONTROL);
+        event.SetShiftDown(modifiers & wxMOD_SHIFT);
+        return svKey::fromEvent(event);
+    };
+    CHECK(fromEvent('=', wxMOD_SHIFT) == *svKey::fromString("+"));
+    CHECK(fromEvent(WXK_NUMPAD_SUBTRACT, 0) == *svKey::fromString("-"));
+    CHECK(fromEvent(WXK_NUMPAD0, 0) == *svKey::fromString("0"));
+    CHECK(fromEvent('O', wxMOD_CONTROL) == *svKey::fromString("Ctrl+O"));
+    CHECK(!fromEvent(WXK_SHIFT, wxMOD_SHIFT).isValid());
+
+    // the default keys must be all valid and different
+    svSettings settings;
+    for (size_t i=0; i<SV_COMMAND_COUNT; i++)
+        CHECK(settings.findCommand(settings.keys[i]) == svCommand(i));
+    CHECK(!settings.findCommand(svKey()));
+
+    // a key can be used only once
+    CHECK(settings.assignKey(svCommand::ZoomIn, settings.getKey(svCommand::PanUp)) == svCommand::PanUp);
+    CHECK(!settings.getKey(svCommand::PanUp).isValid());
+    CHECK(!settings.assignKey(svCommand::ZoomIn, settings.getKey(svCommand::ZoomIn)));
+
+    settings.wheelZoom = svWheelZoom::Always;
+    settings.panModifier = svPanModifier::Alt;
+    settings.buttons = svButtonsMode::Fade;
+    settings.layout = "a|b=c;d";
+    wxStringInputStream empty("");
+    wxFileConfig config(empty);
+    CHECK(svSettings::load(config) == svSettings());
+    settings.save(config);
+    CHECK(svSettings::load(config) == settings);
+    config.Write("View/PanModifier", 99L);
+    config.Write("Keys/ZoomOut", "nonsense");
+    CHECK(svSettings::load(config).panModifier == svSettings().panModifier);
+    CHECK(svSettings::load(config).getKey(svCommand::ZoomOut) == svSettings().getKey(svCommand::ZoomOut));
+
+    svViewButtons buttons;
+    CHECK(!buttons.hitTest(wxPoint(0, 0)));
+    buttons.setCommands({ svCommand::ZoomIn, svCommand::ZoomOut });
+    buttons.setLayout(wxSize(800, 600), 32);
+    const wxRect area = buttons.getArea();
+    CHECK(wxRect(0, 0, 800, 600).Contains(area));
+    CHECK(buttons.hitTest(area.GetTopLeft() + wxPoint(10, 10)) == svCommand::ZoomIn);
+    CHECK(buttons.hitTest(area.GetBottomRight() - wxPoint(10, 10)) == svCommand::ZoomOut);
+    CHECK(!buttons.hitTest(wxPoint(400, 300)));
+}
+
 static void testNVS()
 {
     svCircuit ckt;
@@ -811,6 +883,7 @@ int main(int argc, char** argv)
     testRandomLayouts();
     testNVS();
     testLTspice();
+    testSettings();
     testFiles(argv[1]);
     svDeviceFactory::unregisterAllDevices();
 

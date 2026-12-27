@@ -41,12 +41,16 @@
     <ClCompile Include="..\..\src\ltspice.cpp" />
     <ClCompile Include="..\..\src\netlist.cpp" />
     <ClCompile Include="..\..\src\router.cpp" />
+    <ClCompile Include="..\..\src\settings.cpp" />
+    <ClCompile Include="..\..\src\viewbuttons.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\src\devices.h" />
     <ClInclude Include="..\..\src\ltspice.h" />
     <ClInclude Include="..\..\src\netlist.h" />
     <ClInclude Include="..\..\src\router.h" />
+    <ClInclude Include="..\..\src\settings.h" />
+    <ClInclude Include="..\..\src\viewbuttons.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\resources.rc" />

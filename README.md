@@ -10,7 +10,8 @@ The graphical representations helps to understand the electrical/electronic circ
 * Open a SPICE netlist from a file or paste its text (`File -> Paste SPICE netlist...`).
 * Automatic placement of the devices and routing of the wires. Different nets never overlap: they can only cross at a right angle, and connections are marked with a dot.
 * Move the devices with the left mouse button; click the right one while dragging to rotate them.
-* Zoom with CTRL and the mouse wheel.
+* Scroll with the mouse wheel and zoom with SHIFT (or CTRL) and the wheel; move the schematic with SHIFT and the left mouse button, with the middle one or dragging an empty area. The buttons over the schematic zoom, show it all and open the preferences.
+* Change the behavior of the mouse, the keys and the buttons (`View -> Preferences...`). The panels can be moved, stacked and detached.
 * Save and load the schematic in the native NVS format.
 * Render a netlist to a PNG image from the command line:
 
@@ -18,7 +19,7 @@ The graphical representations helps to understand the electrical/electronic circ
 NetlistViewer --input circuit.cir --output circuit.png
 ```
 
-* View the subcircuits: choose one from the list in the toolbar, or double click its box in the schematic. When the main circuit is just a small one around a single subcircuit, the latter is shown first. From the command line, use `--circuit <name>`.
+* Browse the subcircuits: choose one from the tree on the left, or double click its box in the schematic; the buttons over the schematic go up to the parent circuit or back to the previous one. The subcircuits which are not defined in the netlist show only their pins. From the command line, use `--circuit <name>`.
 * Export the schematic to LTspice (`File -> Export to LTspice...`), with the original values, models and analyses. From the command line, use an output file with the `.asc` extension:
 
 ```

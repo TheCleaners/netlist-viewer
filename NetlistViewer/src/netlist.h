@@ -117,6 +117,10 @@ static wxRect2DDouble rotateRect(const wxRect2DDouble& r, svRotation rot)
     return ret;
 }
 
+//! Returns the font for the texts of the schematic, whose size depends on the zoom.
+//! It's the default font of the system when the grid spacing is 40 pixels.
+wxFont getSchematicFont(unsigned int gridSpacing, bool isSmall = false);
+
 namespace boost {
 namespace serialization {
     // NOTE: when the class Archive corresponds to an output archive, the
@@ -310,6 +314,9 @@ public:     // drawing functions
     //! changing the position of one of the circuit's devices.
     void updateBoundingBox();
 
+    //! Returns the area (in grid units) used by the devices, their texts and the wires.
+    wxRect2DDouble getDrawnArea() const;
+
     //! Returns the bounding box for the devices of this circuit
     //! as grid coordinates.
     const wxRect& getBoundingBox() const
@@ -370,9 +377,22 @@ public:
 //! Returns the index of the subcircuit with the given name, or wxNOT_FOUND.
 int findCircuit(const svCircuitArray& circuits, const wxString& name);
 
-//! Returns the index of the most interesting circuit: it's the first one, unless it is just
-//! a small top-level circuit around a single subcircuit.
-size_t getMainCircuit(const svCircuitArray& circuits);
+//! Adds a circuit with only the external pins for each subcircuit which is used but not defined,
+//! so that the user can see how it's connected. Returns the number of these circuits, which are
+//! the last ones of the array.
+size_t addMissingSubcircuits(svCircuitArray& circuits);
+
+//! An instance of a circuit inside the others.
+struct svHierarchyItem
+{
+    size_t circuit;             //!< The index of the circuit.
+    std::string instance;       //!< The name of the device, e.g. "X1"; it's empty for the roots.
+    int parent;                 //!< The index of the parent item or wxNOT_FOUND.
+};
+
+//! Returns all the instances of the circuits; each item follows its parent, and the first one is the
+//! top-level circuit. The circuits which are not used by the others are roots as well.
+std::vector<svHierarchyItem> buildHierarchy(const svCircuitArray& circuits);
 
 //! Warns the user about the devices of the given circuit which are not completely supported.
 void warnAboutGenericDevices(const svCircuit& circuit);

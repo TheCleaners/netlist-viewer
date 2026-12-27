@@ -36,11 +36,19 @@
 #include "netlist.h"
 #include "devices.h"
 #include "ltspice.h"
+#include "settings.h"
+#include "viewbuttons.h"
+#include <wx/aui/framemanager.h>
+#include <wx/config.h>
+#include <wx/treectrl.h>
+#include <wx/stopwatch.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -69,6 +77,11 @@
     FILTER_ALL_FILES
 
 static const unsigned int DEFAULT_GRID_SIZE = 40;
+static constexpr int MIN_GRID_SIZE = 4;
+static constexpr int MAX_GRID_SIZE = 200;
+static constexpr double ZOOM_STEP = 1.15;
+static constexpr int PAN_STEP = 60;             // in pixels
+static constexpr int FADE_DELAY = 1500;         // in milliseconds
 
 struct svHeadlessOptions
 {
@@ -232,7 +245,7 @@ static bool ConvertNetlist(const wxString& inputPath,
         return false;
     }
 
-    const int index = circuitName.empty() ? (int)getMainCircuit(subcktArray) : findCircuit(subcktArray, circuitName);
+    const int index = circuitName.empty() ? 0 : findCircuit(subcktArray, circuitName);
     if (index == wxNOT_FOUND || (circuitName.empty() && subcktArray.size() > 1))
     {
         wxString names;
@@ -365,16 +378,20 @@ static bool ConvertNetlist(const wxString& inputPath,
 // IDs for the controls and the menu commands
 enum
 {
-    SpiceViewer_ShowGrid = wxID_HIGHEST+1,
-    SpiceViewer_OpenNVS,
+    SpiceViewer_OpenNVS = wxID_HIGHEST+1,
+    SpiceViewer_ShowTree,
     SpiceViewer_PasteNetlist,
     SpiceViewer_Export,
     SpiceViewer_ExportLTspice,
     SpiceViewer_OpenNetlist = wxID_OPEN,
     SpiceViewer_Quit = wxID_EXIT,
+    SpiceViewer_Preferences = wxID_PREFERENCES,
 
     SpiceViewer_Help = wxID_HELP,
-    SpiceViewer_About = wxID_ABOUT
+    SpiceViewer_About = wxID_ABOUT,
+
+    // the commands of the View menu; one for each svCommand
+    SpiceViewer_FirstCommand = wxID_HIGHEST+100
 };
 
 // ----------------------------------------------------------------------------
@@ -405,81 +422,103 @@ private:
     int m_headlessExitCode = 0;
 };
 
-// define a scrollable canvas for displaying the schematic
-class SpiceViewerCanvas: public wxScrolledCanvas
+// the window displaying the schematic
+class SpiceViewerCanvas: public wxWindow
 {
 public:
-    SpiceViewerCanvas(wxFrame *parent);
-
-    void OnPaint(wxPaintEvent &event);
-    void OnMouseMove(wxMouseEvent &event);
-    void OnMouseDown(wxMouseEvent &event);
-    void OnMouseUp(wxMouseEvent &event);
-    void OnMouseWheel(wxMouseEvent &event);
-    void OnDoubleClick(wxMouseEvent &event);
-
-    //! Sets the function called when the user double clicks the instance of a subcircuit.
-    void SetSubcircuitHandler(std::function<void(const wxString&)> handler)
-        { m_subcircuitHandler = std::move(handler); }
+    SpiceViewerCanvas(wxFrame *parent, const svSettings& settings);
 
     void SetCircuit(const svCircuit& ckt)
     { 
         // the device being dragged (if any) is going to be deleted
-        m_pDraggedDev = nullptr;
-        m_idxDraggedDev = wxNOT_FOUND;
+        StopDragging();
 
         m_ckt = ckt; 
-        UpdateVirtualSize();
-        UpdateGraphics();
+        ResetView();
     }
 
     const svCircuit& GetCircuit() const
         { return m_ckt; }
 
-    //! Updates all graphic objects cached in the current circuit (sub)objects.
-    //! This function needs to be called only on new circuit (see SetCircuit())
-    //! and in case the grid size has been changed (see OnMouseWheel()).
-    void UpdateGraphics()
-    {
-        wxGraphicsContext *gc = wxGraphicsContext::Create(this);
-        if (!gc)
-            return;
+    void SetSettings(const svSettings& settings);
 
-        svDeviceFactory::initGraphics(gc, m_gridSize);
-        delete gc;
-    }
+    //! Shows/hides the buttons to go to the parent circuit and to the previous one.
+    void ShowNavigationButtons(bool up, bool back);
 
-    void UpdateVirtualSize()
-    {
-        wxRect rc = m_ckt.getBoundingBox();
-        SetVirtualSize((rc.x+rc.width+10)*m_gridSize,
-                       (rc.y+rc.height+10)*m_gridSize);
-    }
+    //! Shows the whole schematic; it's not enlarged if it's smaller than the window.
+    void ResetView();
 
-    void ShowGrid(bool b)
-    {
-        m_bShowGrid = b; 
-        Refresh();
-    }
+    //! Changes the zoom keeping the given point (in window coordinates) in the same place.
+    void ZoomTo(double gridSize, const wxPoint& pt);
+    void ZoomBy(double factor)
+        { ZoomTo(m_zoom*factor, wxPoint(GetClientSize().x/2, GetClientSize().y/2)); }
+    void Pan(const wxPoint& delta);
+
+    //! Sets the function called with the name of the instance when the user double clicks a subcircuit.
+    void SetSubcircuitHandler(std::function<void(const wxString&)> handler)
+        { m_subcircuitHandler = std::move(handler); }
+
+    //! Sets the function called when the user clicks one of the buttons.
+    void SetCommandHandler(std::function<void(svCommand)> handler)
+        { m_commandHandler = std::move(handler); }
+
+private:        // event handlers
+    void OnPaint(wxPaintEvent &event);
+    void OnSize(wxSizeEvent &event);
+    void OnMouseMove(wxMouseEvent &event);
+    void OnMouseDown(wxMouseEvent &event);
+    void OnMiddleDown(wxMouseEvent &event);
+    void OnMouseUp(wxMouseEvent &event);
+    void OnMouseLeave(wxMouseEvent &event);
+    void OnMouseWheel(wxMouseEvent &event);
+    void OnDoubleClick(wxMouseEvent &event);
+    void OnCaptureLost(wxMouseCaptureLostEvent &event);
+    void OnFadeTimer(wxTimerEvent &event);
 
 private:        // misc vars
     std::function<void(const wxString&)> m_subcircuitHandler;
+    std::function<void(svCommand)> m_commandHandler;
+    svSettings m_settings;
     svCircuit m_ckt;
-    unsigned int m_gridSize;
     wxPen m_gridPen;
-    bool m_bShowGrid;
 
-    //! Moves the dragged device to the given grid position or to the closest one
-    //! which keeps it inside the visible area.
-    void MoveDraggedDevice(const wxPoint& gridPt);
-    void StopDragging();
+private:        // the view
+    double m_zoom = DEFAULT_GRID_SIZE;              // the exact grid size
+    unsigned int m_gridSize = DEFAULT_GRID_SIZE;    // in pixels
+    wxPoint m_offset;                               // the origin of the grid in the window
+    bool m_automaticView = true;                    // until the user moves or zooms the schematic
+
+    //! Converts a point from window coordinates to those used to draw the circuit.
+    wxPoint ToSchematic(const wxPoint& pt) const
+        { return pt - m_offset; }
+    int HitTest(const wxPoint& pt) const
+        { return m_ckt.hitTest(ToSchematic(pt), m_gridSize, m_gridSize/5 /* tolerance in px */); }
+
+    void SetZoom(double gridSize);
+
+private:        // the buttons
+    svViewButtons m_buttons;
+    std::optional<svCommand> m_hovered, m_pressed;
+    double m_opacity = 1;
+    wxTimer m_fadeTimer;
+    wxStopWatch m_idleTime;         // since the last movement of the mouse
+
+    void SetHovered(std::optional<svCommand> command);
+    void ShowButtons();
 
 private:        // vars for dragging
-    svBaseDevice* m_pDraggedDev;
+    svBaseDevice* m_pDraggedDev = nullptr;
     wxPoint m_ptDraggedDevOffset; // in pixel coords
-    int m_idxDraggedDev;
+    int m_idxDraggedDev = wxNOT_FOUND;
+    bool m_panning = false;
+    wxPoint m_lastPanPoint;
 
-    wxDECLARE_EVENT_TABLE();
+    //! Moves the dragged device to the given grid position or to the closest valid one.
+    void MoveDraggedDevice(const wxPoint& gridPt);
+    void StartPanning(const wxPoint& pt);
+
+    //! Ends any operation with the mouse.
+    void StopDragging();
 };
 
 // dialog where the user can paste (or type) the text of a SPICE netlist
@@ -501,8 +540,10 @@ class SpiceViewerFrame : public wxFrame
 public:
     SpiceViewerFrame(const wxString& title);
 
+    ~SpiceViewerFrame() override
+        { m_panels.UnInit(); }
+
     // event handlers (these functions should _not_ be virtual)
-    void OnShowGrid(wxCommandEvent& event);
     void OnOpenNetlist(wxCommandEvent& event);
     void OnPasteNetlist(wxCommandEvent& event);
     void OnOpenNVS(wxCommandEvent& event);
@@ -518,14 +559,29 @@ private:
     //! an error) if the given array is empty.
     bool ShowParsedNetlist(svCircuitArray& subcktArray);
 
-    //! Changes the list of the available circuits; then ShowCircuit() must be called.
-    void SetCircuits(const svCircuitArray& circuits, bool placed);
-    void ShowCircuit(size_t idx);
+    //! Changes the available circuits and shows the first one; the last ones, if missing is not
+    //! zero, are those which are used but not defined.
+    void SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing = 0);
+
+    //! Shows the circuit of the given item of the hierarchy.
+    void ShowCircuit(int item, bool addToHistory = true);
+
+    void Execute(svCommand command);
+    void SetSettings(const svSettings& settings);
+    void OnKey(wxKeyEvent& event);
 
     svCircuitArray m_circuits;
     std::vector<bool> m_placed;     // the circuits whose devices were already placed
-    int m_current = wxNOT_FOUND;
-    wxChoice* m_choice = nullptr;
+    size_t m_firstMissing = 0;      // the first circuit which isn't defined
+    std::vector<svHierarchyItem> m_hierarchy;
+    std::vector<wxTreeItemId> m_treeItems;      // one for each item of the hierarchy
+    std::vector<int> m_history;     // the items shown before the current one
+    int m_current = wxNOT_FOUND;    // the current item of the hierarchy
+
+    wxAuiManager m_panels;
+    wxTreeCtrl* m_tree = nullptr;
+    svSettings m_settings;
+    svPreferencesDialog* m_preferences = nullptr;
 
     SpiceViewerCanvas* m_canvas;
 
@@ -600,6 +656,10 @@ bool SpiceViewerApp::OnInit()
         return true;
     }
 
+    // on Linux keep the settings in ~/.config
+    SetAppName("NetlistViewer");
+    wxStandardPaths::Get().SetFileLayout(wxStandardPaths::FileLayout_XDG);
+
     // create the main application window
     auto *frame = new SpiceViewerFrame("Netlist viewer");
 
@@ -660,7 +720,6 @@ PasteNetlistDialog::PasteNetlistDialog(wxWindow* parent)
 // ----------------------------------------------------------------------------
 
 wxBEGIN_EVENT_TABLE(SpiceViewerFrame, wxFrame)
-    EVT_MENU(SpiceViewer_ShowGrid,    SpiceViewerFrame::OnShowGrid)
     EVT_MENU(SpiceViewer_OpenNetlist, SpiceViewerFrame::OnOpenNetlist)
     EVT_MENU(SpiceViewer_PasteNetlist, SpiceViewerFrame::OnPasteNetlist)
     EVT_MENU(SpiceViewer_OpenNVS,     SpiceViewerFrame::OnOpenNVS)
@@ -681,8 +740,6 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     SetIcons(bundle);
 
     auto *fileMenu = new wxMenu;
-    fileMenu->AppendCheckItem(SpiceViewer_ShowGrid, "&Show grid", 
-                              "Should the grid for the devices be shown?")->Check();
     fileMenu->Append(SpiceViewer_OpenNetlist, "&Open SPICE netlist...", "Open a SPICE netlist to view");
     fileMenu->Append(SpiceViewer_PasteNetlist, "&Paste SPICE netlist...\tCtrl-Shift-V", 
                      "Paste the text of a SPICE netlist to view");
@@ -695,6 +752,29 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
 
         // TODO: export routine for gEDA: http://geda.seul.org/wiki/geda:file_format_spec
 
+    // the keys are not shown here because they would become fixed: see OnKey()
+    auto *viewMenu = new wxMenu;
+    for (const svCommand command : { svCommand::ZoomIn, svCommand::ZoomOut, svCommand::ActualSize, svCommand::ResetView,
+                                     svCommand::Up, svCommand::Back, svCommand::ToggleGrid })
+    {
+        const int id = SpiceViewer_FirstCommand + int(command);
+        const bool check = command == svCommand::ToggleGrid;
+        viewMenu->Append(id, check ? "Show the grid" : getCommandInfo(command).description, "",
+                         check ? wxITEM_CHECK : wxITEM_NORMAL);
+        Bind(wxEVT_MENU, [this, command](wxCommandEvent&) { Execute(command); }, id);
+    }
+    viewMenu->Append(SpiceViewer_ShowTree, "Show the panel with the circuits", "", wxITEM_CHECK);
+    Bind(wxEVT_MENU, [this](wxCommandEvent& event) {
+        m_panels.GetPane(m_tree).Show(event.IsChecked());
+        m_panels.Update();
+    }, SpiceViewer_ShowTree);
+    Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+        event.Check(m_panels.GetPane(m_tree).IsShown());
+    }, SpiceViewer_ShowTree);
+    viewMenu->AppendSeparator();
+    viewMenu->Append(SpiceViewer_Preferences, "&Preferences...", "Change the mouse, the keys and the buttons");
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { Execute(svCommand::Preferences); }, SpiceViewer_Preferences);
+
     auto *helpMenu = new wxMenu;
     helpMenu->Append(SpiceViewer_Help, "&Help...\tF1", "Show help page");
     helpMenu->Append(SpiceViewer_About, "&About...", "Show about dialog");
@@ -702,6 +782,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     // now append the freshly created menu to the menu bar...
     auto *menuBar = new wxMenuBar();
     menuBar->Append(fileMenu, "&File");
+    menuBar->Append(viewMenu, "&View");
     menuBar->Append(helpMenu, "&Help");
 
     // ... and attach this menu bar to the frame
@@ -714,28 +795,119 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     // create the main canvas of this application
     // (it will get automatically linked to this frame and its size will be
     //  adjusted to fill the entire window)
-    m_canvas = new SpiceViewerCanvas(this);
-    m_canvas->SetSubcircuitHandler([this](const wxString& name) {
-        if (const int idx = findCircuit(m_circuits, name); idx != wxNOT_FOUND)
-            ShowCircuit(idx);
-        else
-            SetStatusText("The subcircuit " + name + " is not defined in this netlist");
+    m_settings = svSettings::load(*wxConfigBase::Get());
+    m_canvas = new SpiceViewerCanvas(this, m_settings);
+    m_canvas->SetCommandHandler([this](svCommand command) { Execute(command); });
+    m_canvas->SetSubcircuitHandler([this](const wxString& instance) {
+        const auto it = std::ranges::find_if(m_hierarchy, [&](const svHierarchyItem& item) {
+            return item.parent == m_current && instance == wxString(item.instance);
+        });
+        if (it != m_hierarchy.end())
+            ShowCircuit(it - m_hierarchy.begin());
     });
 
-    // the list of the circuits in the current netlist
-    wxToolBar *toolBar = CreateToolBar();
-    m_choice = new wxChoice(toolBar, wxID_ANY, wxDefaultPosition, wxSize(300, -1));
-    m_choice->SetToolTip("The circuit to show; double click a subcircuit to open it");
-    m_choice->Disable();
-    m_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent& event) { ShowCircuit(event.GetSelection()); });
-    toolBar->AddControl(m_choice);
-    toolBar->Realize();
+    m_tree = new wxTreeCtrl(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(220, 300)),
+                            wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_LINES_AT_ROOT | wxTR_SINGLE);
+    m_tree->Bind(wxEVT_TREE_SEL_CHANGED, [this](wxTreeEvent& event) {
+        const auto it = std::ranges::find(m_treeItems, event.GetItem());
+        if (event.GetItem().IsOk() && it != m_treeItems.end())
+            ShowCircuit(it - m_treeItems.begin());
+    });
+
+    // the panels can be moved, stacked and detached by the user
+    m_panels.SetManagedWindow(this);
+    m_panels.AddPane(m_canvas, wxAuiPaneInfo().Name("schematic").CenterPane().PaneBorder(false));
+    m_panels.AddPane(m_tree, wxAuiPaneInfo().Name("circuits").Caption("Circuits").Left().MaximizeButton(false)
+                                            .BestSize(FromDIP(wxSize(220, 300))).MinSize(FromDIP(wxSize(120, 80))));
+    if (!m_settings.layout.empty())
+        m_panels.LoadPerspective(m_settings.layout, false);
+    m_panels.GetPane(m_canvas).Show();
+    m_panels.Update();
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+        m_settings.layout = m_panels.SavePerspective();
+        m_settings.save(*wxConfigBase::Get());
+        event.Skip();
+    });
+
+    Bind(wxEVT_CHAR_HOOK, &SpiceViewerFrame::OnKey, this);
+    SetSettings(m_settings);
+    SetClientSize(FromDIP(wxSize(1000, 700)));
+    m_canvas->SetFocus();
 }
 
-void SpiceViewerFrame::OnShowGrid(wxCommandEvent& event)
+void SpiceViewerFrame::SetSettings(const svSettings& settings)
 {
-    if (m_canvas)
-        m_canvas->ShowGrid(event.IsChecked());
+    m_settings = settings;
+    m_canvas->SetSettings(settings);
+    GetMenuBar()->Check(SpiceViewer_FirstCommand + int(svCommand::ToggleGrid), settings.showGrid);
+    if (m_preferences)
+        m_preferences->setSettings(settings);
+    settings.save(*wxConfigBase::Get());
+}
+
+void SpiceViewerFrame::Execute(svCommand command)
+{
+    switch (command)
+    {
+    case svCommand::ZoomIn:      return m_canvas->ZoomBy(ZOOM_STEP*ZOOM_STEP);
+    case svCommand::ZoomOut:     return m_canvas->ZoomBy(1/(ZOOM_STEP*ZOOM_STEP));
+    case svCommand::ResetView:   return m_canvas->ResetView();
+    case svCommand::ActualSize:
+        return m_canvas->ZoomTo(DEFAULT_GRID_SIZE, wxPoint(m_canvas->GetClientSize().x/2, m_canvas->GetClientSize().y/2));
+
+    // NOTE: the schematic moves in the opposite direction of the view
+    case svCommand::PanLeft:     return m_canvas->Pan(wxPoint(PAN_STEP, 0));
+    case svCommand::PanRight:    return m_canvas->Pan(wxPoint(-PAN_STEP, 0));
+    case svCommand::PanUp:       return m_canvas->Pan(wxPoint(0, PAN_STEP));
+    case svCommand::PanDown:     return m_canvas->Pan(wxPoint(0, -PAN_STEP));
+
+    case svCommand::ToggleGrid:
+    {
+        svSettings settings(m_settings);
+        settings.showGrid = !settings.showGrid;
+        return SetSettings(settings);
+    }
+    case svCommand::Up:
+        if (m_current != wxNOT_FOUND && m_hierarchy[m_current].parent != wxNOT_FOUND)
+            ShowCircuit(m_hierarchy[m_current].parent);
+        return;
+    case svCommand::Back:
+        if (!m_history.empty())
+        {
+            const int item = m_history.back();
+            m_history.pop_back();
+            ShowCircuit(item, false);
+        }
+        return;
+    case svCommand::OpenNetlist:
+    {
+        wxCommandEvent event;
+        return OnOpenNetlist(event);
+    }
+    case svCommand::Preferences:
+        // it's not modal: the changes can be tried immediately on the schematic
+        if (!m_preferences)
+            m_preferences = new svPreferencesDialog(this, m_settings, [this](const svSettings& settings) {
+                SetSettings(settings);
+            });
+        m_preferences->Show();
+        m_preferences->Raise();
+        return;
+    case svCommand::COUNT:
+        break;
+    }
+}
+
+void SpiceViewerFrame::OnKey(wxKeyEvent& event)
+{
+    // some keys are needed to use the tree
+    const svKey key = svKey::fromEvent(event);
+    const bool isTreeKey = key.modifiers == 0 && key.code >= WXK_START;     // e.g. the arrows
+    const auto command = m_tree->HasFocus() && isTreeKey ? std::nullopt : m_settings.findCommand(key);
+    if (command)
+        Execute(*command);
+    else
+        event.Skip();
 }
 
 void SpiceViewerFrame::OnOpenNetlist(wxCommandEvent& WXUNUSED(event))
@@ -787,34 +959,54 @@ bool SpiceViewerFrame::ShowParsedNetlist(svCircuitArray& subcktArray)
         return false;
     }
 
-    SetCircuits(subcktArray, false);
-    ShowCircuit(getMainCircuit(m_circuits));
+    const size_t missing = addMissingSubcircuits(subcktArray);
+    SetCircuits(subcktArray, false, missing);
     return true;
 }
 
-void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed)
+void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing)
 {
     m_circuits = circuits;
     m_placed.assign(circuits.size(), placed);
+    m_firstMissing = circuits.size() - missing;
+    m_hierarchy = buildHierarchy(circuits);
+    m_history.clear();
     m_current = wxNOT_FOUND;
 
-    m_choice->Clear();
-    for (const auto& circuit : circuits)
-        m_choice->Append(circuit.getName());
-    m_choice->Enable(circuits.size() > 1);
+    // each item follows its parent
+    m_treeItems.clear();
+    m_tree->DeleteAllItems();
+    const wxTreeItemId root = m_tree->AddRoot("");
+    for (const auto& [circuit, instance, parent] : m_hierarchy)
+    {
+        wxString label(m_circuits[circuit].getName());
+        if (!instance.empty())
+            label = wxString(instance) + ": " + label;
+        if (circuit >= m_firstMissing)
+            label += " (not defined)";
+        m_treeItems.push_back(m_tree->AppendItem(parent == wxNOT_FOUND ? root : m_treeItems[parent], label));
+    }
+    if (!m_treeItems.empty())
+        m_tree->Expand(m_treeItems[0]);
+    ShowCircuit(0);
 }
 
-void SpiceViewerFrame::ShowCircuit(size_t idx)
+void SpiceViewerFrame::ShowCircuit(int item, bool addToHistory)
 {
-    if (std::cmp_equal(idx, m_current))
+    if (item == m_current)
         return;
 
-    // the user may have moved some devices
     if (m_current != wxNOT_FOUND)
-        m_circuits[m_current] = m_canvas->GetCircuit();
-    m_current = idx;
+    {
+        // the user may have moved some devices
+        m_circuits[m_hierarchy[m_current].circuit] = m_canvas->GetCircuit();
+        if (addToHistory)
+            m_history.push_back(m_current);
+    }
+    m_current = item;
 
     // there can be a lot of subcircuits: place their devices only when needed
+    const size_t idx = m_hierarchy[item].circuit;
     svCircuit& circuit = m_circuits[idx];
     if (!m_placed[idx])
     {
@@ -824,11 +1016,15 @@ void SpiceViewerFrame::ShowCircuit(size_t idx)
     }
 
     m_canvas->SetCircuit(circuit);
-    m_canvas->Scroll(0, 0);
-    m_choice->SetSelection(idx);
+    m_canvas->ShowNavigationButtons(m_hierarchy[item].parent != wxNOT_FOUND, !m_history.empty());
+    m_tree->SelectItem(m_treeItems[item]);      // NOTE: calls this function again
     SetTitle(wxString::Format("Netlist Viewer [%s]", circuit.getName()));
-    SetStatusText(m_circuits.size() > 1 ? wxString::Format("Circuit %zu of %zu", idx+1, m_circuits.size()) : wxString());
-    Refresh();
+
+    // show where we are, e.g. "amplifier > X1: OPAMP"
+    wxString path;
+    for (int i=item; i != wxNOT_FOUND; i=m_hierarchy[i].parent)
+        path = m_tree->GetItemText(m_treeItems[i]) + (path.empty() ? "" : " > ") + path;
+    SetStatusText(path);
 }
 
 void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
@@ -853,7 +1049,6 @@ void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
             svCircuit ckt;
             ia >> ckt;
             SetCircuits({ ckt }, true);
-            ShowCircuit(0);
         } 
         catch (const std::exception& e)
         {
@@ -947,97 +1142,253 @@ void SpiceViewerFrame::OnAbout(wxCommandEvent& WXUNUSED(event))
 // SpiceViewerCanvas
 // ----------------------------------------------------------------------------
 
-wxBEGIN_EVENT_TABLE(SpiceViewerCanvas, wxScrolledCanvas)
-    EVT_PAINT(SpiceViewerCanvas::OnPaint)
-
-    EVT_MOUSEWHEEL(SpiceViewerCanvas::OnMouseWheel)
-    EVT_MOTION(SpiceViewerCanvas::OnMouseMove)
-
-    // left&right mouse buttons:
-    EVT_LEFT_DOWN(SpiceViewerCanvas::OnMouseDown)
-    EVT_LEFT_DCLICK(SpiceViewerCanvas::OnDoubleClick)
-    EVT_LEFT_UP(SpiceViewerCanvas::OnMouseUp)
-    EVT_RIGHT_UP(SpiceViewerCanvas::OnMouseUp)
-wxEND_EVENT_TABLE()
-
-SpiceViewerCanvas::SpiceViewerCanvas(wxFrame *parent)
-        : wxScrolledCanvas(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                           wxHSCROLL | wxVSCROLL | wxFULL_REPAINT_ON_RESIZE)
+SpiceViewerCanvas::SpiceViewerCanvas(wxFrame *parent, const svSettings& settings)
+        : wxWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxFULL_REPAINT_ON_RESIZE | wxWANTS_CHARS),
+          m_settings(settings), m_fadeTimer(this)
 {
-    m_pDraggedDev = nullptr;
-    m_idxDraggedDev = wxNOT_FOUND;
-    m_gridSize = DEFAULT_GRID_SIZE;
     m_gridPen = wxPen(*wxLIGHT_GREY, 1, wxPENSTYLE_DOT);
-    m_bShowGrid = true;
 
-    SetScrollRate(m_gridSize/10, m_gridSize/10);
     SetCursor(wxCURSOR_CROSS);
-    SetBackgroundStyle(wxBG_STYLE_CUSTOM);
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    ShowNavigationButtons(false, false);
+
+    Bind(wxEVT_PAINT, &SpiceViewerCanvas::OnPaint, this);
+    Bind(wxEVT_SIZE, &SpiceViewerCanvas::OnSize, this);
+    Bind(wxEVT_MOTION, &SpiceViewerCanvas::OnMouseMove, this);
+    Bind(wxEVT_LEFT_DOWN, &SpiceViewerCanvas::OnMouseDown, this);
+    Bind(wxEVT_LEFT_DCLICK, &SpiceViewerCanvas::OnDoubleClick, this);
+    Bind(wxEVT_MIDDLE_DOWN, &SpiceViewerCanvas::OnMiddleDown, this);
+    Bind(wxEVT_LEFT_UP, &SpiceViewerCanvas::OnMouseUp, this);
+    Bind(wxEVT_MIDDLE_UP, &SpiceViewerCanvas::OnMouseUp, this);
+    Bind(wxEVT_RIGHT_UP, &SpiceViewerCanvas::OnMouseUp, this);
+    Bind(wxEVT_LEAVE_WINDOW, &SpiceViewerCanvas::OnMouseLeave, this);
+    Bind(wxEVT_MOUSEWHEEL, &SpiceViewerCanvas::OnMouseWheel, this);
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, &SpiceViewerCanvas::OnCaptureLost, this);
+    Bind(wxEVT_TIMER, &SpiceViewerCanvas::OnFadeTimer, this);
+}
+
+void SpiceViewerCanvas::SetSettings(const svSettings& settings)
+{
+    m_settings = settings;
+    ShowButtons();
+    Refresh();
+}
+
+void SpiceViewerCanvas::ShowNavigationButtons(bool up, bool back)
+{
+    std::vector<svCommand> commands = { svCommand::ZoomIn, svCommand::ZoomOut, svCommand::ResetView,
+                                        svCommand::ToggleGrid, svCommand::Preferences };
+    if (back)
+        commands.insert(commands.begin(), svCommand::Back);
+    if (up)
+        commands.insert(commands.begin(), svCommand::Up);
+    m_buttons.setCommands(commands);
+    SetHovered(std::nullopt);
+    Refresh();
+}
+
+// ----------------------------------------------------------------------------
+// the view
+// ----------------------------------------------------------------------------
+
+void SpiceViewerCanvas::SetZoom(double gridSize)
+{
+    m_zoom = std::clamp<double>(gridSize, MIN_GRID_SIZE, MAX_GRID_SIZE);
+    const auto rounded = (unsigned int)wxRound(m_zoom);
+
+    // update all the graphic objects, which depend on the size of the grid
+    m_gridSize = rounded;
+    if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(this)); gc)
+        svDeviceFactory::initGraphics(gc.get(), m_gridSize);
+    Refresh();
+}
+
+void SpiceViewerCanvas::ZoomTo(double gridSize, const wxPoint& pt)
+{
+    const wxPoint point = ToSchematic(pt);
+    const double previous = m_gridSize;
+    SetZoom(gridSize);
+    m_offset = pt - wxPoint(wxRound(point.x*m_gridSize/previous), wxRound(point.y*m_gridSize/previous));
+    m_automaticView = false;
+}
+
+void SpiceViewerCanvas::Pan(const wxPoint& delta)
+{
+    m_offset += delta;
+    m_automaticView = false;
+    Refresh();
+}
+
+void SpiceViewerCanvas::ResetView()
+{
+    m_automaticView = true;
+
+    wxRect2DDouble area = m_ckt.getDrawnArea();
+    area.Inset(-1, -1);
+    const wxSize size = GetClientSize();
+    SetZoom(std::min({ (double)DEFAULT_GRID_SIZE, std::floor(size.x/area.m_width), std::floor(size.y/area.m_height) }));
+    m_offset = wxPoint(wxRound((size.x - area.m_width*m_gridSize)/2 - area.m_x*m_gridSize),
+                       wxRound((size.y - area.m_height*m_gridSize)/2 - area.m_y*m_gridSize));
+}
+
+void SpiceViewerCanvas::OnSize(wxSizeEvent &event)
+{
+    m_buttons.setLayout(GetClientSize(), FromDIP(32));
+    if (m_automaticView)
+        ResetView();
+    event.Skip();
 }
 
 void SpiceViewerCanvas::OnPaint(wxPaintEvent &WXUNUSED(event))
 {
-#if 1
-    wxPaintDC dc(this);
-    DoPrepareDC(dc);
-#else
-    wxBufferedPaintDC dc(this, wxBUFFER_VIRTUAL_AREA);
-#endif
-
-    // clear our background
+    wxAutoBufferedPaintDC dc(this);
     dc.SetBackground(*wxWHITE_BRUSH);
-    dc.SetBackgroundMode(wxSOLID);
-    dc.SetPen(*wxTRANSPARENT_PEN);
-    //dc.Clear();  -- doesn't clear all the virtual area!
-    dc.DrawRectangle(wxPoint(0,0), GetVirtualSize()+wxSize(1,1));
+    dc.Clear();
 
-    // draw the grid
-    if (m_bShowGrid)
+    const wxSize size = GetClientSize();
+    if (m_settings.showGrid && m_gridSize >= 8)
     {
+        // draw only the visible part of the grid
+        const int grid = m_gridSize;
+        const auto first = [grid](int offset) { return (offset%grid + grid) % grid; };
         dc.SetPen(m_gridPen);
-        wxSize sz = GetVirtualSize();
-        for (int xx=m_gridSize; xx<sz.GetWidth(); xx+=m_gridSize)
-            dc.DrawLine(xx, 0, xx, sz.GetHeight());
-        for (int yy=m_gridSize; yy<sz.GetHeight(); yy+=m_gridSize)
-            dc.DrawLine(0, yy, sz.GetWidth(), yy);
+        for (int x=first(m_offset.x); x<size.x; x+=grid)
+            dc.DrawLine(x, 0, x, size.y);
+        for (int y=first(m_offset.y); y<size.y; y+=grid)
+            dc.DrawLine(0, y, size.x, y);
     }
 
-    const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
-    if (!gc)
+    // draw the schematic currently loaded
+    // NOTE: the devices reset the transformation of the graphics context, not the one of the DC
+    dc.SetDeviceOrigin(m_offset.x, m_offset.y);
+    if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
+        m_ckt.draw(gc.get(), m_gridSize, m_pDraggedDev ? m_idxDraggedDev : wxNOT_FOUND);
+
+    dc.SetDeviceOrigin(0, 0);
+    if (m_settings.buttons != svButtonsMode::Never && m_opacity > 0)
+        if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
+            m_buttons.draw(gc.get(), m_opacity, m_hovered);
+}
+
+// ----------------------------------------------------------------------------
+// the buttons
+// ----------------------------------------------------------------------------
+
+void SpiceViewerCanvas::SetHovered(std::optional<svCommand> command)
+{
+    if (m_hovered == command)
         return;
 
-    // draw the schematic currently loaded
-    m_ckt.draw(gc.get(), m_gridSize, m_pDraggedDev ? m_idxDraggedDev : wxNOT_FOUND);
+    m_hovered = command;
+    SetCursor(command ? wxCURSOR_HAND : wxCURSOR_CROSS);
+    if (command)
+    {
+        const wxString key = m_settings.getKey(*command).toString();
+        SetToolTip(wxString(getCommandInfo(*command).description) + (key.empty() ? key : " (" + key + ")"));
+    }
+    else
+        UnsetToolTip();
+    RefreshRect(m_buttons.getArea());
+}
+
+void SpiceViewerCanvas::ShowButtons()
+{
+    m_idleTime.Start();
+    if (m_opacity < 1)
+    {
+        m_opacity = 1;
+        RefreshRect(m_buttons.getArea());
+    }
+    if (m_settings.buttons != svButtonsMode::Fade)
+        m_fadeTimer.Stop();
+    else if (!m_fadeTimer.IsRunning())
+        m_fadeTimer.Start(50);
+}
+
+void SpiceViewerCanvas::OnFadeTimer(wxTimerEvent &WXUNUSED(event))
+{
+    if (m_hovered || m_idleTime.Time() < FADE_DELAY)
+        return;
+
+    m_opacity = std::max(0.0, m_opacity - 0.1);
+    if (m_opacity == 0)
+        m_fadeTimer.Stop();
+    RefreshRect(m_buttons.getArea());
+}
+
+// ----------------------------------------------------------------------------
+// the mouse
+// ----------------------------------------------------------------------------
+
+void SpiceViewerCanvas::StartPanning(const wxPoint& pt)
+{
+    m_panning = true;
+    m_lastPanPoint = pt;
+    SetCursor(wxCURSOR_SIZING);
+    if (!HasCapture())
+        CaptureMouse();
+}
+
+void SpiceViewerCanvas::OnMiddleDown(wxMouseEvent &event)
+{
+    if (!m_pDraggedDev && !m_panning)
+        StartPanning(event.GetPosition());
 }
 
 void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
 {
-    if (m_pDraggedDev != nullptr || !event.LeftDown())
+    SetFocus();
+    if (m_pDraggedDev || m_panning)
         return;
 
-    wxClientDC dc(this);
-    DoPrepareDC(dc);
+    if (m_settings.buttons != svButtonsMode::Never)
+        if (m_pressed = m_buttons.hitTest(event.GetPosition()); m_pressed)
+            return;
 
-    wxPoint click(event.GetLogicalPosition(dc));
-    int idx = m_ckt.hitTest(click, m_gridSize, m_gridSize/5 /* tolerance in px */);
+    const bool modifier = (m_settings.panModifier == svPanModifier::Shift && event.ShiftDown()) ||
+                          (m_settings.panModifier == svPanModifier::Ctrl && event.ControlDown()) ||
+                          (m_settings.panModifier == svPanModifier::Alt && event.AltDown());
+    const int idx = modifier ? wxNOT_FOUND : HitTest(event.GetPosition());
     if (idx == wxNOT_FOUND)
+    {
+        if (modifier || m_settings.panEmptyArea)
+            StartPanning(event.GetPosition());
         return;
+    }
 
     // the device we're dragging:
     m_pDraggedDev = m_ckt.getDevices().at(idx);
     m_idxDraggedDev = idx;
     m_ckt.setFastRouting(true);
+    if (!HasCapture())
+        CaptureMouse();
 
     // the offset (in pixel) between the clicked point and the reference node of the dragged device
-    m_ptDraggedDevOffset = m_pDraggedDev->getGridPosition()*m_gridSize - click;
+    m_ptDraggedDevOffset = m_pDraggedDev->getGridPosition()*m_gridSize - ToSchematic(event.GetPosition());
 
     Refresh();
 }
 
 void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
 {
-    if (!m_pDraggedDev)
+    ShowButtons();
+    if (m_panning)
+    {
+        if (!event.LeftIsDown() && !event.MiddleIsDown())
+        {
+            StopDragging();
+            return;
+        }
+        Pan(event.GetPosition() - m_lastPanPoint);
+        m_lastPanPoint = event.GetPosition();
         return;
+    }
+
+    if (!m_pDraggedDev)
+    {
+        SetHovered(m_settings.buttons != svButtonsMode::Never ? m_buttons.hitTest(event.GetPosition()) : std::nullopt);
+        return;
+    }
 
     if (!event.LeftIsDown())
     {
@@ -1046,63 +1397,86 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
         return;
     }
 
-    wxClientDC dc(this);
-    DoPrepareDC(dc);
-    wxPoint click(event.GetLogicalPosition(dc));
-
     // compute the delta of the distance (in grid units) from the original
     // dragged device's position
-    double dx = double(click.x + m_ptDraggedDevOffset.x)/m_gridSize - m_pDraggedDev->getGridPosition().x;
-    double dy = double(click.y + m_ptDraggedDevOffset.y)/m_gridSize - m_pDraggedDev->getGridPosition().y;
+    const wxPoint click = ToSchematic(event.GetPosition());
+    const double dx = double(click.x + m_ptDraggedDevOffset.x)/m_gridSize - m_pDraggedDev->getGridPosition().x;
+    const double dy = double(click.y + m_ptDraggedDevOffset.y)/m_gridSize - m_pDraggedDev->getGridPosition().y;
 
     // are we closer to another grid point?
     if (fabs(dx)>0.5 || fabs(dy)>0.5)
-    {
-        // get the position of the closest grid point
-        wxPoint newGridPt = m_pDraggedDev->getGridPosition() + wxPoint(wxRound(dx),wxRound(dy));
-
-        MoveDraggedDevice(newGridPt);
-    }
+        MoveDraggedDevice(m_pDraggedDev->getGridPosition() + wxPoint(wxRound(dx),wxRound(dy)));
 }
 
 void SpiceViewerCanvas::MoveDraggedDevice(const wxPoint& gridPt)
 {
-    // NOTE: the canvas cannot be scrolled to negative coordinates
+    // NOTE: the names of the nets are not drawn at negative coordinates
     m_pDraggedDev->setGridPosition(
         wxPoint(wxMax(gridPt.x, 1 - m_pDraggedDev->getLeftmostGridNodePosition()),
                 wxMax(gridPt.y, 1 - m_pDraggedDev->getTopmostGridNodePosition())));
 
-    // update&refresh
     m_ckt.updateBoundingBox();
-    UpdateVirtualSize();
+    m_automaticView = false;        // the schematic must not move under the mouse
     Refresh();
 }
 
 void SpiceViewerCanvas::StopDragging()
 {
+    if (HasCapture())
+        ReleaseMouse();
+    if (m_panning)
+        SetCursor(wxCURSOR_CROSS);
+
     m_pDraggedDev = nullptr;
+    m_idxDraggedDev = wxNOT_FOUND;
+    m_panning = false;
+    m_pressed.reset();
     m_ckt.setFastRouting(false);
     Refresh();
 }
 
 void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
 {
-    if (event.LeftUp())
-        StopDragging();
-    else if (event.RightUp() && m_pDraggedDev)
+    if (event.RightUp())
     {
         // rotate the device being dragged
-        m_pDraggedDev->rotateClockwise();
-        MoveDraggedDevice(m_pDraggedDev->getGridPosition());
+        if (m_pDraggedDev)
+        {
+            m_pDraggedDev->rotateClockwise();
+            MoveDraggedDevice(m_pDraggedDev->getGridPosition());
+        }
+        return;
     }
+    if (event.MiddleUp() && m_pDraggedDev)
+        return;
+
+    const auto pressed = event.LeftUp() ? m_pressed : std::nullopt;
+    StopDragging();
+    if (pressed && m_buttons.hitTest(event.GetPosition()) == pressed && m_commandHandler)
+        m_commandHandler(*pressed);
+}
+
+void SpiceViewerCanvas::OnMouseLeave(wxMouseEvent &WXUNUSED(event))
+{
+    if (!m_panning && !m_pDraggedDev)
+        SetHovered(std::nullopt);
+}
+
+void SpiceViewerCanvas::OnCaptureLost(wxMouseCaptureLostEvent &WXUNUSED(event))
+{
+    StopDragging();
 }
 
 void SpiceViewerCanvas::OnDoubleClick(wxMouseEvent &event)
 {
-    wxClientDC dc(this);
-    DoPrepareDC(dc);
+    // two fast clicks on a button are just two clicks
+    if (m_settings.buttons != svButtonsMode::Never && m_buttons.hitTest(event.GetPosition()))
+    {
+        OnMouseDown(event);
+        return;
+    }
 
-    const int idx = m_ckt.hitTest(event.GetLogicalPosition(dc), m_gridSize, m_gridSize/5 /* tolerance in px */);
+    const int idx = HitTest(event.GetPosition());
     if (idx == wxNOT_FOUND || !m_subcircuitHandler)
         return;
 
@@ -1112,32 +1486,29 @@ void SpiceViewerCanvas::OnDoubleClick(wxMouseEvent &event)
 
     // NOTE: the handler can replace the current circuit
     StopDragging();
-    m_subcircuitHandler(block->getSubcircuitName());
+    m_subcircuitHandler(block->getReference());
 }
 
 void SpiceViewerCanvas::OnMouseWheel(wxMouseEvent &event)
 {
-    if (!event.ControlDown())
-    {
-        wxPoint offset;
-        if (event.GetWheelAxis() == 0)      // vertical
-            offset = wxPoint(0, -2*event.GetWheelRotation()/event.GetWheelDelta());
-        else if (event.GetWheelAxis() == 1)      // horizontal
-            offset = wxPoint(-2*event.GetWheelRotation()/event.GetWheelDelta(), 0);
+    // NOTE: this can also be a fraction, e.g. with a touchpad
+    const double steps = double(event.GetWheelRotation())/event.GetWheelDelta();
+    const bool horizontal = event.GetWheelAxis() == wxMOUSE_WHEEL_HORIZONTAL;
 
-        Scroll(GetViewStart() + offset);
+    // NOTE: with SHIFT some platforms already convert the vertical movements to horizontal ones
+    const bool shiftZooms = m_settings.wheelZoom == svWheelZoom::ShiftOrCtrl && event.ShiftDown();
+    const bool zoom = shiftZooms ||
+                      (!horizontal && event.ControlDown() != (m_settings.wheelZoom == svWheelZoom::Always));
+    if (zoom)
+        ZoomTo(m_zoom*std::pow(ZOOM_STEP, m_settings.invertZoom ? -steps : steps), event.GetPosition());
+    else if (m_panning || m_pDraggedDev)
+        return;         // the schematic is already moved by the mouse
+    else if (horizontal)
+        Pan(wxPoint(wxRound(-steps*PAN_STEP), 0));
+    else
+        Pan(event.ShiftDown() ? wxPoint(wxRound(steps*PAN_STEP), 0) : wxPoint(0, wxRound(steps*PAN_STEP)));
 
-        return;
-    }
-
-    // zoom!
-    m_gridSize += 2*event.GetWheelRotation()/event.GetWheelDelta();
-    if (m_gridSize < 10)
-        m_gridSize = 10;
-    else if (m_gridSize > 150)
-        m_gridSize = 150;
-
-    UpdateGraphics();
-    UpdateVirtualSize();
-    Refresh();
+    // the point under the mouse is different now
+    if (m_pDraggedDev)
+        m_ptDraggedDevOffset = m_pDraggedDev->getGridPosition()*m_gridSize - ToSchematic(event.GetPosition());
 }

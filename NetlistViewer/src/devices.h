@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <string_view>
 
 #include "netlist.h"
@@ -270,11 +271,9 @@ public:     // drawing functions
             // orientation. This is easier to scan than rotating values with
             // the symbol body and matches conventional schematics.
             gc->SetTransform(gc->CreateMatrix());
-            wxFont nameFont = *wxSWISS_FONT;
+            wxFont nameFont = getSchematicFont(gridSpacing);
             nameFont.SetWeight(wxFONTWEIGHT_BOLD);
-            wxFont detailFont = *wxSWISS_FONT;
-            if (detailFont.GetPointSize() > 7)
-                detailFont.SetPointSize(detailFont.GetPointSize()-1);
+            const wxFont detailFont = getSchematicFont(gridSpacing, true);
 
             wxDouble nameW = 0, nameH = 0, detailW = 0, detailH = 0;
             wxDouble descent = 0, externalLeading = 0;
@@ -298,7 +297,7 @@ public:     // drawing functions
             const wxRect bb = getRealBoundingBox(gridSpacing);
             // Leave enough white space that ref/value text never visually
             // merges with a component lead or body at the normal 40 px grid.
-            const double gap = std::max(6.0, gridSpacing / 5.0);
+            const double gap = gridSpacing / 5.0;
             double x = bb.GetLeft();
             double y = bb.GetTop() - textH - gap;
 
@@ -313,19 +312,21 @@ public:     // drawing functions
                 x = bb.GetLeft() + (bb.GetWidth() - textW) / 2.0;
             }
 
+            // the small texts are blurred if they are not aligned with the pixels
+            y = std::round(y);
             const wxRect2DDouble area(x, y, textW, textH);
             if (!name.empty())
             {
                 gc->SetFont(nameFont, *wxBLACK);
                 const double lineX = above ? x + (textW-nameW)/2.0 : x;
-                gc->DrawText(name, lineX, y);
-                y += nameH + lineGap;
+                gc->DrawText(name, std::round(lineX), y);
+                y = std::round(y + nameH + lineGap);
             }
             if (showDetail)
             {
                 gc->SetFont(detailFont, *wxBLACK);
                 const double lineX = above ? x + (textW-detailW)/2.0 : x;
-                gc->DrawText(detail, lineX, y);
+                gc->DrawText(detail, std::round(lineX), y);
             }
             return area;
         }

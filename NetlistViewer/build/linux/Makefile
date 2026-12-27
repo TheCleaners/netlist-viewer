@@ -41,13 +41,15 @@ COMPILER_PREFIX=gcc
 CPPDEPS=-MMD -MP
 WX_CONFIG_FLAGS=
 SPICE_VIEWER_CXXFLAGS = -std=gnu++23 -W -Wall -Isrc `$(WX_CONFIG) --cxxflags $(WX_CONFIG_FLAGS)` $(CXXFLAGS) $(BOOST_CXXFLAGS)
-SPICE_VIEWER_LDDFLAGS = $(LDFLAGS) $(BOOST_LDFLAGS) `$(WX_CONFIG) $(WX_CONFIG_FLAGS) --libs adv,core,base`
+SPICE_VIEWER_LDDFLAGS = $(LDFLAGS) $(BOOST_LDFLAGS) `$(WX_CONFIG) $(WX_CONFIG_FLAGS) --libs aui,core,base`
 SPICE_VIEWER_OBJECTS =  \
 	$(COMPILER_PREFIX)/spice_viewer_app.o \
 	$(COMPILER_PREFIX)/spice_viewer_eng.o \
 	$(COMPILER_PREFIX)/spice_viewer_netlist.o \
 	$(COMPILER_PREFIX)/spice_viewer_router.o \
 	$(COMPILER_PREFIX)/spice_viewer_ltspice.o \
+	$(COMPILER_PREFIX)/spice_viewer_settings.o \
+	$(COMPILER_PREFIX)/spice_viewer_viewbuttons.o \
 	$(COMPILER_PREFIX)/spice_viewer_devices.o
 
 INSTALL_DIR=`$(WX_CONFIG) --prefix`/bin
@@ -85,6 +87,12 @@ $(COMPILER_PREFIX)/spice_viewer_netlist.o: ../../src/netlist.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_ltspice.o: ../../src/ltspice.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
+
+$(COMPILER_PREFIX)/spice_viewer_settings.o: ../../src/settings.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
+
+$(COMPILER_PREFIX)/spice_viewer_viewbuttons.o: ../../src/viewbuttons.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_router.o: ../../src/router.cpp

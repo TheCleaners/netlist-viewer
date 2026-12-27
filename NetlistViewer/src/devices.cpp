@@ -271,10 +271,7 @@ void svBlock::draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen&
     gc->DrawRectangle((m_position.x + body.GetLeft())*grid, (m_position.y + body.GetTop())*grid,
                       body.m_width*grid, body.m_height*grid);
 
-    wxFont font = *wxSWISS_FONT;
-    if (font.GetPointSize() > 7)
-        font.SetPointSize(font.GetPointSize()-1);
-    gc->SetFont(font, *wxBLACK);
+    gc->SetFont(getSchematicFont(gridSpacing, true), *wxBLACK);
 
     for (unsigned int i=0; i<getNodesCount(); i++)
     {
@@ -286,7 +283,7 @@ void svBlock::draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen&
         wxDouble w = 0, h = 0;
         gc->GetTextExtent(name, &w, &h);
         const double gap = grid/10;
-        gc->DrawText(name, border.x - w/2 - dir.x*(w/2 + gap), border.y - h/2 - dir.y*(h/2 + gap));
+        gc->DrawText(name, std::round(border.x - w/2 - dir.x*(w/2 + gap)), std::round(border.y - h/2 - dir.y*(h/2 + gap)));
     }
 }
 

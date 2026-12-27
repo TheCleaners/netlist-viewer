@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <ranges>
 #include <utility>
@@ -150,6 +151,16 @@ bool svString::getValue(double *res) const
     return true;
 }
 
+wxFont getSchematicFont(unsigned int gridSpacing, bool isSmall)
+{
+    wxFont font = *wxSWISS_FONT;
+    double size = font.GetPointSize();
+    if (isSmall && size > 7)
+        size--;
+    font.SetFractionalPointSize(std::max(1.0, size*gridSpacing/40));
+    return font;
+}
+
 // ----------------------------------------------------------------------------
 // svParserSPICE
 // ----------------------------------------------------------------------------
@@ -226,33 +237,75 @@ int findCircuit(const svCircuitArray& circuits, const wxString& name)
     return it != circuits.end() ? int(it - circuits.begin()) : wxNOT_FOUND;
 }
 
-size_t getMainCircuit(const svCircuitArray& circuits)
+//! Returns the name of the subcircuit of the given device; it's empty for the other devices.
+static std::string getSubcircuitName(const svBaseDevice* device)
 {
-    if (circuits.size() < 2)
-        return 0;
+    const auto* block = dynamic_cast<const svBlock*>(device);
+    return block ? block->getSubcircuitName() : "";
+}
 
-    // the external pins are not real devices; only the subcircuits have them
-    const auto isPin = [](const svBaseDevice* device) { return device->getSPICEid() == 0; };
-    const auto& devices = circuits[0].getDevices();
-    if (std::ranges::any_of(devices, isPin))
-        return 0;
-
-    const svBlock* instance = nullptr;
-    for (const auto* device : devices)
-        if (device->getSPICEid() == 'X')
+size_t addMissingSubcircuits(svCircuitArray& circuits)
+{
+    const size_t defined = circuits.size();
+    for (size_t i=0; i<defined; i++)
+        for (size_t j=0; j<circuits[i].getDevices().size(); j++)
         {
-            if (instance)
-                return 0;
-            instance = dynamic_cast<const svBlock*>(device);
-        }
-    if (!instance)
-        return 0;
+            const auto* device = circuits[i].getDevices()[j];
+            const std::string name = getSubcircuitName(device);
+            if (name.empty() || findCircuit(circuits, name) != wxNOT_FOUND)
+                continue;
 
-    const int idx = findCircuit(circuits, instance->getSubcircuitName());
-    if (idx <= 0)
-        return 0;
-    const auto& inner = circuits[idx].getDevices();
-    return inner.size() - std::ranges::count_if(inner, isPin) > devices.size() ? idx : 0;
+            // the names of the pins are unknown: use the numbers shown by the instances
+            svCircuit missing(name);
+            for (unsigned int pin=1; pin<=device->getNodesCount(); pin++)
+                missing.addExternalNode("pin" + std::to_string(pin));
+            circuits.push_back(missing);
+        }
+    return circuits.size() - defined;
+}
+
+std::vector<svHierarchyItem> buildHierarchy(const svCircuitArray& circuits)
+{
+    // the big libraries could have a huge number of nested instances
+    constexpr size_t MAX_ITEMS = 5000;
+
+    // find the circuits used by each one
+    struct Child { std::string instance; size_t circuit; };
+    std::vector<std::vector<Child>> children(circuits.size());
+    std::vector<bool> used(circuits.size(), false), visited(circuits.size(), false);
+    for (size_t i=0; i<circuits.size(); i++)
+        for (const auto* device : circuits[i].getDevices())
+            if (const std::string name = getSubcircuitName(device); !name.empty())
+                if (const int idx = findCircuit(circuits, name); idx != wxNOT_FOUND)
+                {
+                    children[i].push_back({ device->getReference().ToStdString(), size_t(idx) });
+                    if (std::cmp_not_equal(idx, i))
+                        used[idx] = true;
+                }
+
+    std::vector<svHierarchyItem> ret;
+    const auto add = [&](auto& self, size_t circuit, const std::string& instance, int parent) -> void {
+        // a circuit which contains itself is an error of the netlist
+        for (int i=parent; i != wxNOT_FOUND; i=ret[i].parent)
+            if (ret[i].circuit == circuit)
+                return;
+        if (ret.size() >= MAX_ITEMS && parent != wxNOT_FOUND)
+            return;
+
+        visited[circuit] = true;
+        const int item = ret.size();
+        ret.push_back({ circuit, instance, parent });
+        for (const Child& child : children[circuit])
+            self(self, child.circuit, child.instance, item);
+    };
+
+    for (size_t i=0; i<circuits.size(); i++)
+        if (!used[i])
+            add(add, i, "", wxNOT_FOUND);
+    for (size_t i=0; i<circuits.size(); i++)
+        if (!visited[i])
+            add(add, i, "", wxNOT_FOUND);
+    return ret;
 }
 
 void warnAboutGenericDevices(const svCircuit& circuit)
@@ -1709,10 +1762,7 @@ static void drawNetName(wxGraphicsContext* gc, const svNetRoute& net, unsigned i
         if (terminal.externalPin)
             return;     // the pin already shows the name
 
-    wxFont font = *wxSWISS_FONT;
-    if (font.GetPointSize() > 7)
-        font.SetPointSize(font.GetPointSize()-1);
-    gc->SetFont(font, wxColour(0, 0, 160));
+    gc->SetFont(getSchematicFont(gridSize, true), wxColour(0, 0, 160));
 
     wxDouble w = 0, h = 0;
     gc->GetTextExtent(net.node, &w, &h);
@@ -1747,7 +1797,7 @@ static void drawNetName(wxGraphicsContext* gc, const svNetRoute& net, unsigned i
             isFree = !rc.Intersects(obstacles[j]);
         if (isFree)
         {
-            gc->DrawText(net.node, rc.m_x, rc.m_y);
+            gc->DrawText(net.node, std::round(rc.m_x), std::round(rc.m_y));
             obstacles.push_back(rc);
             return;
         }
@@ -1762,7 +1812,7 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
     // draw all the devices
     wxPen normal(*wxBLACK, 2),
           selected(*wxRED, 2);
-    gc->SetFont(*wxSWISS_FONT, *wxBLACK);
+    gc->SetFont(getSchematicFont(gridSize), *wxBLACK);
     for (size_t i=0; i<m_devices.size(); i++)
     {
         obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, std::cmp_equal(selectedDevice, i) ? selected : normal));
@@ -1805,7 +1855,7 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
             }
             else if (isPowerNode(node))
             {
-                gc->SetFont(*wxSWISS_FONT, *wxBLACK);
+                gc->SetFont(getSchematicFont(gridSize), *wxBLACK);
                 drawPowerNetMarker(gc, terminal, node, gridSize);
             }
         }
@@ -1834,6 +1884,37 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
 
     for (const auto& net : nets)
         drawNetName(gc, net, gridSize, obstacles);
+}
+
+wxRect2DDouble svCircuit::getDrawnArea() const
+{
+    if (m_devices.empty())
+        return wxRect2DDouble();
+
+    const wxPoint first = m_devices[0]->getGridPosition();
+    wxRect2DDouble ret(first.x, first.y, 0, 0);
+    for (const auto* device : m_devices)
+    {
+        // there can be a marker near each pin, with the symbol of the ground or a name
+        const wxPoint pos = device->getGridPosition();
+        for (unsigned int i=0; i<device->getNodesCount(); i++)
+        {
+            const svNode& node = device->getNode(i);
+            const int length = node == svGroundNode || isPowerNode(node) ? 2 : 1;
+            const wxPoint pt = pos + device->getRelativeGridNodePosition(i) + device->getRelativeGridNodeDirection(i)*length;
+            ret.Union(wxPoint2DDouble(pt.x, pt.y));
+        }
+        ret.Union(wxPoint2DDouble(pos.x + device->getLeftmostGridNodePosition(), pos.y + device->getTopmostGridNodePosition()));
+        ret.Union(wxPoint2DDouble(pos.x + device->getRightmostGridNodePosition(), pos.y + device->getBottommostGridNodePosition()));
+        ret.Union(device->getTextRect());
+    }
+    for (const auto& net : getRoutes())
+        for (const auto& [from, to] : net.edges)
+        {
+            ret.Union(wxPoint2DDouble(from.x, from.y));
+            ret.Union(wxPoint2DDouble(to.x, to.y));
+        }
+    return ret;
 }
 
 std::vector<wxPoint> svCircuit::getDeviceNodesConnectedTo(const svNode& node) const
