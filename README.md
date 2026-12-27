@@ -28,6 +28,8 @@ NetlistViewer --input circuit.cir --output circuit.png
 NetlistViewer --input circuit.cir --output circuit.asc
 ```
 
+LTspice schematics can also be opened, like the netlists: the devices keep their original positions, unless you use `Edit -> Arrange automatically` (or `--arrange`). The symbols are searched next to the schematic and in the library of LTspice, if it's installed (also with Wine); the most common ones are always available.
+
 The symbols which are not available in LTspice, e.g. the ones of the subcircuits, are saved as `.asy` files next to the `.asc` one: keep them together.
 
 Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist.

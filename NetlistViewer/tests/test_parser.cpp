@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <string>
@@ -809,6 +810,115 @@ static void testPowerNodes()
     CHECK(routes.size() == 1 && routes[0].node == "vref" && !routes[0].edges.empty());
 }
 
+static void testLTspiceImport()
+{
+    // the files available for the imports
+    std::map<wxString, wxString> files;
+    const svLTspiceLoader loader = [&](const wxString& name, bool library) -> std::optional<wxString> {
+        const auto it = files.find((library ? "lib/" : "") + name);
+        return it != files.end() ? std::optional(it->second) : std::nullopt;
+    };
+    const auto convert = [&](const wxString& asc) {
+        const auto ret = convertFromLTspice("Version 4\nSHEET 1 880 680\n" + asc, "t", loader);
+        return ret ? ret->netlist : "error: " + ret.error();
+    };
+
+    // the wires which cross each other are not connected; a wire which ends over another one is
+    CHECK(convert("WIRE 0 0 200 0\nWIRE 100 -100 100 100\nFLAG 0 0 a\nFLAG 100 100 b\nSYMBOL res -16 -16 R0\nSYMATTR InstName R1\n"
+                  "SYMATTR Value 1k\nSYMBOL res 84 84 R0\nSYMATTR InstName R2\nSYMATTR Value 2k\n") ==
+          "* t\nR1 a 1 1k\nR2 b 2 2k\n.end\n");
+    CHECK(convert("WIRE 0 0 200 0\nWIRE 100 0 100 100\nFLAG 0 0 a\nSYMBOL res 84 84 R0\nSYMATTR InstName R2\n") == "* t\nR2 a 1 R\n.end\n");
+
+    // rotated and mirrored symbols; the positions were checked with LTspice
+    CHECK(convert("FLAG 0 16 a\nFLAG 64 16 b\nSYMBOL cap 0 0 M90\nSYMATTR InstName C1\n") == "* t\nC1 a b C\n.end\n");
+    CHECK(convert("FLAG 0 16 a\nFLAG -64 16 b\nSYMBOL cap 0 0 R90\nSYMATTR InstName C1\n") == "* t\nC1 a b C\n.end\n");
+    CHECK(convert("FLAG 16 0 a\nFLAG 16 -64 b\nSYMBOL cap 0 0 M180\nSYMATTR InstName C1\n") == "* t\nC1 a b C\n.end\n");
+    CHECK(convert("FLAG -64 0 c\nFLAG 0 48 b\nFLAG -64 96 0\nSYMBOL npn 0 0 M0\nSYMATTR InstName U1\nSYMATTR Value X\n") ==
+          "* t\nQU1 c b 0 X\n.end\n");
+
+    // the directives, the comments and the attributes
+    CHECK(convert("FLAG 0 16 a\nFLAG 0 96 0\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value \"\"\nSYMATTR Value2 AC 1\n"
+                  "SYMATTR SpiceLine Rser=1\nTEXT 0 0 Left 2 !.ac dec 10 1 1k\\n.param x=1\nTEXT 0 0 Left 2 ;wow!\n") ==
+          "* t\nV1 a 0 AC 1 Rser=1\n.ac dec 10 1 1k\n.param x=1\n.end\n");
+    CHECK(convert("FLAG 48 0 d\nFLAG 0 80 g\nFLAG 48 96 s\nSYMBOL nmos 0 0 R0\nSYMATTR InstName M1\n") == "* t\nM1 d g s s NMOS\n.end\n");
+
+    // the symbols of the library, those near the schematic and the missing ones
+    files["lib/OpAmps/x.asy"] = "SYMATTR Prefix X\nSYMATTR Value x1\nSYMATTR Value2 x2\nSYMATTR SpiceModel x.lib\n"
+                                "PIN 0 32 NONE 0\nPINATTR PinName Out\nPINATTR SpiceOrder 2\nPIN 0 0 NONE 0\nPINATTR PinName In+\nPINATTR SpiceOrder 1\n";
+    CHECK(convert("FLAG 0 0 i\nFLAG 0 32 o\nSYMBOL OpAmps\\\\x 0 0 R0\nSYMATTR InstName U1\n") == "* t\nXU1 i o x2\n.lib x.lib\n.end\n");
+    CHECK(convert("FLAG 0 0 i\nSYMBOL my symbol 0 0 R0\nSYMATTR InstName U1\n") == "* t\n.end\n");
+    files["my symbol.asy"] = "SYMATTR Prefix R\nPIN 0 0 NONE 0\nPIN 0 9 NONE 0\n";
+    CHECK(convert("FLAG 0 0 i\nSYMBOL my symbol 0 0 R0\nSYMATTR InstName U1\n") == "* t\nRU1 i 1\n.end\n");
+
+    // the special functions have always 8 pins
+    files["lib/buf.asy"] = "SYMATTR Prefix A\nSYMATTR SpiceModel BUF\nPIN 0 0 NONE 0\nPINATTR SpiceOrder 1\nPIN 9 0 NONE 0\nPINATTR SpiceOrder 7\n"
+                           "PIN 9 9 NONE 0\nPINATTR SpiceOrder 6\n";
+    CHECK(convert("FLAG 0 0 i\nFLAG 9 0 o\nSYMBOL buf 0 0 R0\nSYMATTR InstName A1\n") == "* t\nA1 i 0 0 0 0 0 o 0 BUF\n.end\n");
+
+    // the hierarchical schematics, also when they contain themselves
+    files["sub.asy"] = "SymbolType BLOCK\nPIN 0 0 NONE 0\nPINATTR PinName p\nPINATTR SpiceOrder 1\n";
+    files["sub.asc"] = "Version 4\nSHEET 1 0 0\nFLAG 16 16 p\nFLAG 16 96 0\nSYMBOL res 0 0 R0\nSYMATTR InstName R1\nSYMATTR Value 5\n"
+                       "SYMBOL sub 16 16 R0\nSYMATTR InstName X9\n";
+    CHECK(convert("FLAG 0 0 i\nSYMBOL sub 0 0 R0\nSYMATTR InstName X1\n") ==
+          "* t\nX1 i sub\n.subckt sub p\nR1 p 0 5\nX9 p sub\n.ends\n.end\n");
+
+    // these are not schematics
+    CHECK(!convertFromLTspice("", "t", loader) && !convertFromLTspice("V1 a 0 1\nR1 a 0 1\n", "t", loader));
+
+    // the devices keep their positions
+    const auto arr = importLTspice("Version 4\nSHEET 1 880 680\nWIRE 0 0 960 0\nFLAG 0 80 0\nFLAG 960 80 0\nSYMBOL res -16 -16 R0\n"
+                                   "SYMATTR InstName R1\nSYMBOL res 944 -16 R0\nSYMATTR InstName R2\n", "t", loader);
+    CHECK(arr && arr->size() == 1 && (*arr)[0].isPlaced());
+    const auto& devices = (*arr)[0].getDevices();
+    CHECK(devices.size() == 2 && devices[1]->getGridPosition() == devices[0]->getGridPosition() + wxPoint(10, 0));
+
+    // unless they are too far
+    const auto distant = importLTspice("Version 4\nSHEET 1 0 0\nFLAG 0 0 a\nFLAG 9000000 9000000 a\nSYMBOL res -16 -16 R0\nSYMATTR InstName R1\n"
+                                   "SYMBOL res 8999984 8999984 R0\nSYMATTR InstName R2\n", "t", loader);
+    CHECK(distant && (*distant)[0].isPlaced() && (*distant)[0].getBoundingBox().width < 100);
+}
+
+//! Exports a circuit to LTspice and imports it again: nothing must change.
+static wxString checkLTspiceRoundTrip(const svCircuit& ckt)
+{
+    const auto schematic = convertToLTspice(ckt, "test");
+    if (!schematic)
+        return schematic.error();
+    const auto arr = importLTspice(wxString::FromUTF8(schematic->asc), "t", [&](const wxString& name, bool) -> std::optional<wxString> {
+        const auto it = schematic->symbols.find(name.BeforeLast('.').utf8_string());
+        return it != schematic->symbols.end() ? std::optional(wxString::FromUTF8(it->second)) : std::nullopt;
+    });
+    if (!arr)
+        return arr.error();
+    if (arr->empty())
+        return ckt.getDevices().empty() ? "" : "no circuit";
+
+    std::map<wxString, const svBaseDevice*> imported;
+    wxPoint offset;
+    for (const auto* device : (*arr)[0].getDevices())
+        if (device->getSPICEid() != 0)
+            imported[device->getReference()] = device;
+    bool first = true;
+    for (const auto* device : ckt.getDevices())
+    {
+        if (device->getSPICEid() == 0)
+            continue;
+        const auto it = imported.find(device->getReference());
+        if (it == imported.end())
+            return "missing " + device->getReference();
+        if (it->second->getNodes() != device->getNodes())
+            return "different nodes for " + device->getReference();
+        if (it->second->getRotation() != device->getRotation())
+            return "different rotation for " + device->getReference();
+        if (first)
+            offset = it->second->getGridPosition() - device->getGridPosition();
+        first = false;
+        if (it->second->getGridPosition() != device->getGridPosition() + offset)
+            return "different position for " + device->getReference();
+    }
+    return "";
+}
+
 static void testSettings()
 {
     for (const char* text : { "+", "-", "A", "Ctrl+,", "Ctrl+Shift+Alt+Home", "F12", "Ctrl++", "Space", "Alt+Left" })
@@ -939,7 +1049,14 @@ static void testFiles(const wxString& root)
         }
 
         for (auto& circuit : arr)
+        {
             testLayout(file, circuit);
+            if (const wxString error = checkLTspiceRoundTrip(circuit); !error.empty())
+            {
+                g_failures++;
+                printf("FAILED: LTspice round trip of %s: %s\n", file, (const char*)error.utf8_str());
+            }
+        }
         if (arr.size() > 1)
         {
             const svCircuit flat = flattenCircuit(arr, 0);
@@ -975,6 +1092,7 @@ int main(int argc, char** argv)
     testNVS();
     testLTspice();
     testPowerNodes();
+    testLTspiceImport();
     testSettings();
     testFlatten();
     testFiles(argv[1]);

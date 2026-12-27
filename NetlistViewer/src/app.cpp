@@ -49,6 +49,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <expected>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -65,7 +66,7 @@
 #define FILTER_NETLISTVIEWERSCHEMATIC_FILES \
     "NetlistViewer schematic (*.nvs)|*.nvs"
 #define FILTER_SPICENETLIST_FILES \
-    "SPICE netlists (*.net;*.cir;*.ckt)|*.net;*.cir;*.ckt"
+    "Netlists and LTspice schematics (*.net;*.cir;*.ckt;*.asc)|*.net;*.cir;*.ckt;*.asc"
 #define FILTER_ALL_FILES \
     "All files (*.*)|*.*"
 
@@ -90,6 +91,7 @@ struct svHeadlessOptions
     wxString outputPath;
     wxString circuit;       // the circuit to show; if empty, it's chosen automatically
     bool flat = false;      // put the contents of the subcircuits in the same sheet
+    bool arrange = false;   // ignore the original positions
     bool showHelp = false;
 
     svHeadlessOptions() = default;
@@ -138,6 +140,7 @@ static void PrintCommandLineUsage(FILE* stream, const wxString& programName)
         wxT("\n")
         wxT("Options:\n")
         wxT("  -i, --input <netlist>    SPICE/PSpice netlist to render.\n")
+        wxT("  -a, --arrange            Ignore the original positions of a LTspice schematic.\n")
         wxT("  -o, --output <file>      PNG image or LTspice schematic (.asc) to create.\n")
         wxT("  -c, --circuit <name>     Circuit or subcircuit to show, if there's more than one.\n")
         wxT("  -f, --flat               Put the contents of the subcircuits in the same sheet.\n")
@@ -187,6 +190,8 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
         }
         else if (arg == wxT("-f") || arg == wxT("--flat"))
             options->flat = true;
+        else if (arg == wxT("-a") || arg == wxT("--arrange"))
+            options->arrange = true;
         else if (arg == wxT("-c") || arg == wxT("--circuit"))
         {
             if (++i >= argc)
@@ -222,11 +227,24 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
     return true;
 }
 
+//! Loads a netlist or a LTspice schematic.
+static std::expected<svCircuitArray, wxString> LoadCircuits(const wxString& path)
+{
+    if (wxFileName(path).GetExt().IsSameAs("asc", false))
+        return loadLTspice(path);
+
+    svCircuitArray ret;
+    if (!svParserSPICE().load(ret, path.ToStdString()))
+        return std::unexpected("Error while parsing the netlist file '" + path + "'");
+    return ret;
+}
+
 //! Saves the given netlist as an image or as a LTspice schematic, according to the extension.
 static bool ConvertNetlist(const wxString& inputPath,
                                const wxString& outputPath,
                                const wxString& circuitName,
                                bool flat,
+                               bool arrange,
                                wxString* error)
 {
     wxFileName inputFile(inputPath);
@@ -236,13 +254,17 @@ static bool ConvertNetlist(const wxString& inputPath,
         return false;
     }
 
-    svParserSPICE parser;
     svCircuitArray subcktArray;
-    if (!parser.load(subcktArray, inputPath.ToStdString()))
+    if (const auto result = LoadCircuits(inputPath); result)
+        subcktArray = *result;
+    else
     {
-        *error = wxString::Format(wxT("Failed to parse netlist: %s"), inputPath.c_str());
+        *error = result.error();
         return false;
     }
+    if (arrange)
+        for (svCircuit& circuit : subcktArray)
+            circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
 
     if (subcktArray.empty())
     {
@@ -483,8 +505,8 @@ public:
     void SetMoveHandler(std::function<void(size_t, const svPlacement&, const svPlacement&)> handler)
         { m_moveHandler = std::move(handler); }
 
-    //! Moves a device and makes sure that it's visible.
-    void PlaceDevice(size_t idx, const svPlacement& placement);
+    //! Moves some devices, given by their indexes, and makes sure that they are visible.
+    void PlaceDevices(const std::vector<std::pair<size_t, svPlacement>>& placements);
 
     //! Ends any operation with the mouse.
     void StopDragging();
@@ -616,9 +638,12 @@ private:
     {
         int item;                   // of the hierarchy
         bool flat;
-        size_t device;
-        svPlacement from, to;
+        std::vector<std::pair<size_t, svPlacement>> from, to;       // by index of the device
     };
+    void AddMove(Move move);
+
+    //! Places all the devices of the current circuit automatically.
+    void Arrange();
     std::vector<Move> m_moves;      // all the changes made by the user, in any circuit
     size_t m_movesDone = 0;         // the next ones were reverted
 
@@ -686,7 +711,7 @@ bool SpiceViewerApp::OnInit()
         wxString error;
         const bool rendered =
             ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, headlessOptions.circuit,
-                           headlessOptions.flat, &error);
+                           headlessOptions.flat, headlessOptions.arrange, &error);
 
         if (!rendered)
         {
@@ -785,7 +810,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     SetIcons(bundle);
 
     auto *fileMenu = new wxMenu;
-    fileMenu->Append(SpiceViewer_OpenNetlist, "&Open SPICE netlist...", "Open a SPICE netlist to view");
+    fileMenu->Append(SpiceViewer_OpenNetlist, "&Open...", "Open a SPICE netlist or a LTspice schematic");
     fileMenu->Append(SpiceViewer_PasteNetlist, "&Paste SPICE netlist...\tCtrl-Shift-V", 
                      "Paste the text of a SPICE netlist to view");
     fileMenu->Append(SpiceViewer_OpenNVS, "Open NVS...", "Open a schematic in the native NetlistViewer format (NVS)");
@@ -798,13 +823,15 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
         // TODO: export routine for gEDA: http://geda.seul.org/wiki/geda:file_format_spec
 
     auto *editMenu = new wxMenu;
-    for (const svCommand command : { svCommand::Undo, svCommand::Redo })
+    for (const svCommand command : { svCommand::Undo, svCommand::Redo, svCommand::Arrange })
     {
         const int id = SpiceViewer_FirstCommand + int(command);
         editMenu->Append(id, getCommandInfo(command).description);
         Bind(wxEVT_MENU, [this, command](wxCommandEvent&) { Execute(command); }, id);
         Bind(wxEVT_UPDATE_UI, [this, command](wxUpdateUIEvent& event) {
-            event.Enable(command == svCommand::Undo ? m_movesDone > 0 : m_movesDone < m_moves.size());
+            event.Enable(command == svCommand::Undo ? m_movesDone > 0 :
+                         command == svCommand::Redo ? m_movesDone < m_moves.size() :
+                                                      m_current != wxNOT_FOUND && !IsFlat());
         }, id);
     }
 
@@ -856,9 +883,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     m_canvas = new SpiceViewerCanvas(this, m_settings);
     m_canvas->SetCommandHandler([this](svCommand command) { Execute(command); });
     m_canvas->SetMoveHandler([this](size_t device, const svPlacement& from, const svPlacement& to) {
-        m_moves.resize(m_movesDone);
-        m_moves.push_back({ m_current, IsFlat(), device, from, to });
-        m_movesDone++;
+        AddMove({ m_current, IsFlat(), { { device, from } }, { { device, to } } });
     });
     m_canvas->SetSubcircuitHandler([this](const wxString& instance) {
         const auto it = std::ranges::find_if(m_hierarchy, [&](const svHierarchyItem& item) {
@@ -964,6 +989,7 @@ void SpiceViewerFrame::Execute(svCommand command)
         return;
     case svCommand::Undo:        return UndoRedo(true);
     case svCommand::Redo:        return UndoRedo(false);
+    case svCommand::Arrange:     return Arrange();
     case svCommand::COUNT:
         break;
     }
@@ -981,7 +1007,36 @@ void SpiceViewerFrame::UndoRedo(bool undo)
         ShowCircuit(move.item);
     if (IsFlat() != move.flat)
         Execute(svCommand::ToggleFlat);
-    m_canvas->PlaceDevice(move.device, undo ? move.from : move.to);
+    m_canvas->PlaceDevices(undo ? move.from : move.to);
+}
+
+void SpiceViewerFrame::AddMove(Move move)
+{
+    m_moves.resize(m_movesDone);
+    m_moves.push_back(std::move(move));
+    m_movesDone++;
+}
+
+void SpiceViewerFrame::Arrange()
+{
+    m_canvas->StopDragging();
+    if (m_current == wxNOT_FOUND || IsFlat())
+        return;
+
+    const auto getPlacements = [](const svCircuit& circuit) {
+        std::vector<std::pair<size_t, svPlacement>> ret;
+        for (const auto* device : circuit.getDevices())
+            ret.push_back({ ret.size(), { device->getGridPosition(), device->getRotation() } });
+        return ret;
+    };
+    svCircuit circuit(m_canvas->GetCircuit());
+    const auto before = getPlacements(circuit);
+    circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    const auto after = getPlacements(circuit);
+    if (before == after)
+        return;
+    AddMove({ m_current, false, before, after });
+    m_canvas->PlaceDevices(after);
 }
 
 void SpiceViewerFrame::OnKey(wxKeyEvent& event)
@@ -1000,22 +1055,18 @@ void SpiceViewerFrame::OnOpenNetlist(wxCommandEvent& WXUNUSED(event))
 {
     wxString defaultPath = wxFileName(wxStandardPaths::Get().GetExecutablePath()).GetPath();
     wxFileDialog 
-        openFileDialog(this, "Open SPICE netlist", defaultPath, "",
+        openFileDialog(this, "Open a SPICE netlist or a LTspice schematic", defaultPath, "",
                        FILTER_SPICENETLIST, wxFD_OPEN|wxFD_FILE_MUST_EXIST);
 
     if (openFileDialog.ShowModal() == wxID_CANCEL)
         return;     // the user changed idea...
     
     // proceed loading the file chosen by the user:
-    svParserSPICE parser;
-    svCircuitArray subcktArray; 
-    if (!parser.load(subcktArray, openFileDialog.GetPath().ToStdString()))
-    {
-        wxLogError("Error while parsing the netlist file '%s'", openFileDialog.GetPath());
-        return;
-    }
-
-    ShowParsedNetlist(subcktArray);
+    auto circuits = LoadCircuits(openFileDialog.GetPath());
+    if (circuits)
+        ShowParsedNetlist(*circuits);
+    else
+        wxLogError("%s", circuits.error());
 }
 
 void SpiceViewerFrame::OnPasteNetlist(wxCommandEvent& WXUNUSED(event))
@@ -1126,7 +1177,8 @@ void SpiceViewerFrame::DisplayCurrentCircuit()
     svCircuit& circuit = m_circuits[idx];
     if (!m_placed[idx])
     {
-        circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+        if (!circuit.isPlaced())        // e.g. it's not a LTspice schematic
+            circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
         m_placed[idx] = true;
         warnAboutGenericDevices(circuit);
     }
@@ -1566,16 +1618,25 @@ void SpiceViewerCanvas::StopDragging()
             m_moveHandler(idx, m_dragStart, end);
 }
 
-void SpiceViewerCanvas::PlaceDevice(size_t idx, const svPlacement& placement)
+void SpiceViewerCanvas::PlaceDevices(const std::vector<std::pair<size_t, svPlacement>>& placements)
 {
     StopDragging();
 
-    svBaseDevice* device = m_ckt.getDevices().at(idx);
-    device->setRotation(placement.rotation);
-    device->setGridPosition(placement.pos);
+    for (const auto& [idx, placement] : placements)
+    {
+        svBaseDevice* device = m_ckt.getDevices().at(idx);
+        device->setRotation(placement.rotation);
+        device->setGridPosition(placement.pos);
+    }
     m_ckt.updateBoundingBox();
+    if (placements.size() != 1)
+    {
+        ResetView();
+        return;
+    }
     m_automaticView = false;
 
+    const svBaseDevice* device = m_ckt.getDevices().at(placements[0].first);
     const wxPoint center = wxPoint(device->getGridCenterPoint()*m_gridSize) + m_offset;
     const wxSize size = GetClientSize();
     if (!wxRect(size).Contains(center))

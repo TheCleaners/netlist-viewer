@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <vector>
+#include <optional>
 #include <string>
 #include <set>
 #include <map>
@@ -226,6 +227,7 @@ class svCircuit
     //! What depends on the wires: it's computed by getRoutes() too.
     mutable std::vector<svTextPlacement> m_textPlacements;
     mutable std::vector<wxRect2DDouble> m_groupAreas;
+    mutable size_t m_badTexts = 0;      //!< How many texts are over something else.
     void placeTexts() const;
     void updateGroupAreas() const;
 
@@ -351,6 +353,10 @@ public:     // misc functions
     //! Updates the devices' positions (in the virtual grid) using the 
     //! specified algorithm. Returns the bounding box of the circuit.
     const wxRect& placeDevices(svPlaceAlgorithm ag);
+
+    //! Places the devices like in another schematic, given the positions of their pins (one item for
+    //! each device; the unknown positions are allowed) in any unit of measure.
+    void placeDevicesLike(const std::vector<std::vector<std::optional<wxPoint>>>& pins);
 
     //! Returns true if the devices already have a position.
     bool isPlaced() const

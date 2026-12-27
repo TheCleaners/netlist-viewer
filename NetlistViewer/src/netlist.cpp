@@ -25,8 +25,12 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
+#include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <utility>
 
@@ -1001,6 +1005,206 @@ void svCircuit::checkLoadedDevices()
         m_devices.clear();
         throw boost::archive::archive_exception(boost::archive::archive_exception::input_stream_error);
     }
+}
+
+//! The grid points used by some devices.
+class OccupiedPoints
+{
+    struct Use { svNode node; bool body; };
+    std::multimap<wxPoint, Use, svGridPointLess> m_points;
+
+    static std::vector<std::pair<wxPoint, Use>> getPoints(const svBaseDevice* device)
+    {
+        std::vector<std::pair<wxPoint, Use>> ret;
+        const wxPoint pos = device->getGridPosition();
+        for (const wxPoint& pt : device->getBodyPoints())
+            ret.push_back({ pos + pt, { "", true } });
+        for (unsigned int i=0; i<device->getNodesCount(); i++)
+        {
+            const svNode& node = device->getNode(i);
+            const wxPoint pin = pos + device->getRelativeGridNodePosition(i);
+            ret.push_back({ pin, { node, false } });
+            if (node == svGroundNode || isPowerNode(node))
+                ret.push_back({ pin + device->getRelativeGridNodeDirection(i), { node, false } });
+        }
+        return ret;
+    }
+
+public:
+    void add(const svBaseDevice* device)
+    {
+        for (const auto& [pt, use] : getPoints(device))
+            m_points.emplace(pt, use);
+    }
+
+    //! Returns true if the given device would be over the others or connected in a wrong way.
+    bool conflicts(const svBaseDevice* device) const
+    {
+        int shared = 0;
+        for (const auto& [pt, use] : getPoints(device))
+        {
+            const auto [first, last] = m_points.equal_range(pt);
+            for (auto it = first; it != last; ++it)
+            {
+                if (use.body || it->second.body || use.node != it->second.node)
+                    return true;
+                shared++;
+            }
+        }
+        if (shared > 1)
+            return true;        // probably they are one over the other
+
+        // the wires must be able to leave the pins, but not necessarily straight on
+        for (unsigned int i=0; i<device->getNodesCount(); i++)
+        {
+            const wxPoint pin = device->getGridPosition() + device->getRelativeGridNodePosition(i),
+                          dir = device->getRelativeGridNodeDirection(i);
+            const auto isFree = [&](const wxPoint& pt) {
+                const auto [first, last] = m_points.equal_range(pt);
+                return std::all_of(first, last, [&](const auto& item) {
+                    return !item.second.body && item.second.node == device->getNode(i);
+                });
+            };
+            if (!isFree(pin + dir) && !isFree(pin + wxPoint(-dir.y, dir.x)) && !isFree(pin + wxPoint(dir.y, -dir.x)))
+                return true;
+        }
+        return false;
+    }
+};
+
+//! Chooses the rotation and the position which put the pins as close as possible to the given ones.
+static void placeLike(svBaseDevice* device, const std::vector<std::optional<wxPoint>>& pins, double unit)
+{
+    double bestError = INFINITY;
+    svRotation bestRotation = SVR_0;
+    wxPoint bestPos;
+    for (const svRotation rotation : { SVR_0, SVR_90, SVR_180, SVR_270 })
+    {
+        device->setRotation(rotation);
+        std::vector<wxRealPoint> offsets;
+        for (unsigned int i=0; i<device->getNodesCount() && i<pins.size(); i++)
+            if (pins[i])
+            {
+                const wxPoint pin = device->getRelativeGridNodePosition(i);
+                offsets.emplace_back(pins[i]->x/unit - pin.x, pins[i]->y/unit - pin.y);
+            }
+        wxRealPoint mean;
+        for (const auto& offset : offsets)
+            mean += offset/double(offsets.size());
+        double error = 0;
+        for (const auto& offset : offsets)
+            error += std::hypot(offset.x - mean.x, offset.y - mean.y);
+
+        // the boxes are different from the original ones: rotate them only if they are really similar
+        if (rotation != SVR_0 && !device->getBodyPoints().empty() && device->getNodesCount() > 3)
+            error = error*2 + 0.1;
+        if (error < bestError - 1e-6)
+        {
+            bestError = error;
+            bestRotation = rotation;
+            bestPos = wxPoint(wxRound(mean.x), wxRound(mean.y));
+        }
+    }
+    device->setRotation(bestRotation);
+    device->setGridPosition(bestPos);
+}
+
+void svCircuit::placeDevicesLike(const std::vector<std::vector<std::optional<wxPoint>>>& pins)
+{
+    const auto isKnown = [&](size_t i) {
+        return i < pins.size() && std::ranges::any_of(pins[i], [](const auto& pin) { return pin.has_value(); });
+    };
+    const auto indexes = std::views::iota(size_t(0), m_devices.size());
+    if (m_devices.empty() || std::ranges::none_of(indexes, isKnown))
+    {
+        placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+        return;
+    }
+
+    // our symbols are different from the original ones, thus the best scale depends on how much space
+    // there's between them; the first one is the scale used to export the schematics to LTspice
+    struct Placement { svRotation rotation; wxPoint pos; };
+    std::vector<Placement> best;
+    double bestCost = INFINITY;
+    for (const double unit : { 96, 72, 56, 48, 40, 32, 24 })
+    {
+        OccupiedPoints occupied;
+        double cost = 0;
+        int right = 0;
+        for (const bool known : { true, false })
+            for (const size_t i : indexes)
+            {
+                if (isKnown(i) != known)
+                    continue;
+                svBaseDevice* device = m_devices[i];
+                if (known)
+                    placeLike(device, pins[i], unit);
+                else
+                    device->setGridPosition(wxPoint(right + 5, 5));
+
+                // find the closest free position
+                const wxPoint original = device->getGridPosition();
+                for (int distance=0; occupied.conflicts(device) && distance < 100; distance++)
+                    for (int d=0; d<8*distance; d++)
+                    {
+                        // walk along the square around the original position
+                        const int side = d/(2*distance), offset = d%(2*distance) - distance;
+                        const std::array<wxPoint, 4> steps = { wxPoint(distance, offset), wxPoint(-distance, -offset),
+                                                               wxPoint(-offset, distance), wxPoint(offset, -distance) };
+                        device->setGridPosition(original + steps[side]);
+                        if (!occupied.conflicts(device))
+                        {
+                            cost += distance;
+                            break;
+                        }
+                    }
+                occupied.add(device);
+                right = std::max(right, device->getGridPosition().x + device->getRightmostGridNodePosition());
+            }
+
+        // NOTE: negative coordinates are not visible
+        wxPoint min(INT_MAX, INT_MAX);
+        for (const auto* device : m_devices)
+        {
+            const wxPoint pos = device->getGridPosition();
+            min.x = std::min(min.x, pos.x + device->getLeftmostGridNodePosition());
+            min.y = std::min(min.y, pos.y + device->getTopmostGridNodePosition());
+        }
+        for (auto* device : m_devices)
+            device->setGridPosition(device->getGridPosition() - min + wxPoint(3, 3));
+        updateBoundingBox();
+
+        // something is too far to look for the wires
+        constexpr double MAX_AREA = 2e6;
+        if (double(m_bb.width + 1)*(m_bb.height + 1) > MAX_AREA)
+            break;
+
+        for (const auto& net : getRoutes())
+            cost += 100.0*net.unrouted.size();
+        cost += m_badTexts;
+        cost = cost/m_devices.size() + 0.05*96/unit;        // prefer the compact schematics
+        if (cost < bestCost)
+        {
+            bestCost = cost;
+            best.clear();
+            for (const auto* device : m_devices)
+                best.push_back({ device->getRotation(), device->getGridPosition() });
+        }
+        if (cost <= 0.05*96/unit)
+            break;
+    }
+
+    if (best.empty())
+    {
+        placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+        return;
+    }
+    for (const size_t i : indexes)
+    {
+        m_devices[i]->setRotation(best[i].rotation);
+        m_devices[i]->setGridPosition(best[i].pos);
+    }
+    updateBoundingBox();
 }
 
 svUGraph svCircuit::buildGraph() const
@@ -2040,6 +2244,7 @@ void svCircuit::placeTexts() const
         for (const auto& [from, to] : net.edges)
             addLine(from, to);
 
+    m_badTexts = 0;
     m_textPlacements.clear();
     for (size_t i=0; i<m_devices.size(); i++)
     {
@@ -2107,6 +2312,8 @@ void svCircuit::placeTexts() const
                     chosen = { side, shift };
                 }
         m_textPlacements[i] = chosen;
+        if (best > 0)
+            m_badTexts++;
     }
 }
 

@@ -52,6 +52,7 @@ SPICE_VIEWER_OBJECTS =  \
 	$(COMPILER_PREFIX)/spice_viewer_router.o \
 	$(COMPILER_PREFIX)/spice_viewer_flatten.o \
 	$(COMPILER_PREFIX)/spice_viewer_ltspice.o \
+	$(COMPILER_PREFIX)/spice_viewer_ltspiceimport.o \
 	$(COMPILER_PREFIX)/spice_viewer_settings.o \
 	$(COMPILER_PREFIX)/spice_viewer_viewbuttons.o \
 	$(COMPILER_PREFIX)/spice_viewer_devices.o
@@ -70,7 +71,7 @@ uninstall:
 clean: 
 	rm -f $(COMPILER_PREFIX)/*.o
 	rm -f $(COMPILER_PREFIX)/*.d
-	rm -f ./NetlistViewer ./test_parser
+	rm -f ./NetlistViewer ./test_parser ./test_window
 
 test_for_selected_wxbuild:
 	@wx-config --list >/dev/null || ( echo "No wx-config utility found on the path. Do you have wxWidgets installed?" ; exit 1 )
@@ -91,6 +92,9 @@ $(COMPILER_PREFIX)/spice_viewer_netlist.o: ../../src/netlist.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_flatten.o: ../../src/flatten.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
+
+$(COMPILER_PREFIX)/spice_viewer_ltspiceimport.o: ../../src/ltspiceimport.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 
 $(COMPILER_PREFIX)/spice_viewer_ltspice.o: ../../src/ltspice.cpp
@@ -117,7 +121,18 @@ $(COMPILER_PREFIX)/test_parser.o: ../../tests/test_parser.cpp
 test: test_for_selected_wxbuild $(COMPILER_PREFIX) ./test_parser
 	./test_parser ../..
 
-.PHONY: all install uninstall clean test
+# this test includes app.cpp
+$(COMPILER_PREFIX)/test_window.o: ../../tests/test_window.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) -I../../src $(CPPDEPS) $<
+
+./test_window: $(COMPILER_PREFIX)/test_window.o $(filter-out %_app.o,$(SPICE_VIEWER_OBJECTS))
+	$(CXX) -o $@ $^ $(SPICE_VIEWER_LDDFLAGS)
+
+# this one needs a display
+check_window: test_for_selected_wxbuild $(COMPILER_PREFIX) ./test_window
+	./test_window
+
+.PHONY: all install uninstall clean test check_window
 
 
 # Dependencies tracking:

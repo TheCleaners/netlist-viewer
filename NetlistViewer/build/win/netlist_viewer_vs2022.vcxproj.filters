@@ -24,6 +24,9 @@
     <ClCompile Include="..\..\src\flatten.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\ltspiceimport.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\ltspice.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

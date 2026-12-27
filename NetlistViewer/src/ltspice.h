@@ -1,15 +1,19 @@
 /////////////////////////////////////////////////////////////////////////////
 // Name:        ltspice.h
-// Purpose:     Export of the circuits as LTspice schematics
+// Purpose:     Export and import of the LTspice schematics
 // Licence:     MIT licence
 /////////////////////////////////////////////////////////////////////////////
 
 #ifndef _LTSPICE_H_
 #define _LTSPICE_H_
 
+#include <deque>
 #include <expected>
+#include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "netlist.h"
 
@@ -31,5 +35,31 @@ std::expected<svLTspiceSchematic, wxString> convertToLTspice(const svCircuit& ck
 
 //! Saves the given circuit as a .asc file; its symbols are saved in the same folder.
 std::expected<void, wxString> saveAsLTspice(const svCircuit& ckt, const wxString& filename);
+
+//! Returns the contents of a file, given its name; it's near the schematic or in the library of LTspice.
+using svLTspiceLoader = std::function<std::optional<wxString>(const wxString& name, bool library)>;
+
+//! A LTspice schematic converted to a netlist.
+struct svLTspiceImport
+{
+    wxString netlist;
+
+    //! The original positions of the pins, by lowercase name of the subcircuit (empty for the main
+    //! circuit) and by uppercase name of the device; those of the external pins begin with '>'.
+    std::map<wxString, std::map<wxString, std::vector<std::optional<wxPoint>>>> pins;
+
+    svSubcircuitMap pinNames;           //!< The names of the pins of the symbols, by subcircuit.
+    // NOTE: with Visual C++ a std::vector<wxString> does not link with the DLL of wxWidgets
+    std::deque<wxString> ports;        //!< The external nodes of the main circuit.
+    std::deque<wxString> missing;      //!< The symbols which were not found.
+};
+
+std::expected<svLTspiceImport, wxString> convertFromLTspice(const wxString& contents, const wxString& name,
+                                                            const svLTspiceLoader& loader);
+
+//! Returns the circuits of a LTspice schematic, with the devices placed like the original ones.
+std::expected<svCircuitArray, wxString> importLTspice(const wxString& contents, const wxString& name,
+                                                      const svLTspiceLoader& loader);
+std::expected<svCircuitArray, wxString> loadLTspice(const wxString& filename);
 
 #endif      // _LTSPICE_H_

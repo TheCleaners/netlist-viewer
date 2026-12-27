@@ -32,7 +32,8 @@ constexpr std::array<svCommandInfo, SV_COMMAND_COUNT> COMMANDS =
     { "OpenNetlist", "Open a netlist",          "Ctrl+O" },
     { "Preferences", "Preferences",             "Ctrl+," },
     { "Undo",        "Undo",                    "Ctrl+Z" },
-    { "Redo",        "Redo",                    "Ctrl+Shift+Z" }
+    { "Redo",        "Redo",                    "Ctrl+Shift+Z" },
+    { "Arrange",     "Arrange automatically",   "Ctrl+L" }
 }};
 
 constexpr std::array<std::pair<int, const char*>, 12> KEY_NAMES =
