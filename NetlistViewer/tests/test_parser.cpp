@@ -205,7 +205,7 @@ static void testBlocks()
 
     // the names of the pins decide their side: here only "out" is on the right...
     CHECK(svParserSPICE().parse(arr, "X1 a b c d amp\n.subckt AMP out in1 in2 in3\nR1 out in1 1k\n.ends"));
-    CHECK(arr.size() == 1 && countRightPins(arr[0]) == 1);
+    CHECK(arr.size() == 2 && countRightPins(arr[0]) == 1);
     // ...while these ones are unknown
     arr.clear();
     CHECK(svParserSPICE().parse(arr, "X1 a b c d amp2"));
@@ -267,10 +267,30 @@ static void testTopLevel()
     CHECK(parser.parse(arr, "Common emitter amplifier\nR1 a b 1k\n.TRAN 1u 1m\n.END\nR2 a b 1k", "test"));
     CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1 && arr[0].getName() == "test");
 
-    // the .SUBCKT blocks are only definitions if there is a top-level circuit
+    // the top-level circuit is the first one
     arr.clear();
     CHECK(parser.parse(arr, "* title\nRload a 0 1k\n.subckt x a b\nR1 a b 1k\nR2 a b 1k\n.ends\n.end"));
-    CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1);
+    CHECK(arr.size() == 2 && arr[0].getDevices().size() == 1 && arr[1].getDevices().size() == 4);
+    CHECK(findCircuit(arr, "X") == 1 && findCircuit(arr, "y") == wxNOT_FOUND);
+    CHECK(getMainCircuit(arr) == 0);        // the subcircuit isn't used
+
+    // show the subcircuit when the top-level circuit is only a small one around it
+    const wxString amp = "\n.subckt AMP a b\nR1 a b 1k\nR2 a b 1k\nR3 a b 1k\n.ends\n.end";
+    arr.clear();
+    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 amp" + amp) && getMainCircuit(arr) == 1);
+    arr.clear();
+    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 amp\nX2 a 0 amp" + amp) && getMainCircuit(arr) == 0);
+    arr.clear();
+    CHECK(parser.parse(arr, "V1 a 0 1\nR1 a 0 1\nR2 a 0 1\nX1 a 0 amp" + amp) && getMainCircuit(arr) == 0);
+    arr.clear();
+    CHECK(parser.parse(arr, "V1 a 0 1\nX1 a 0 other" + amp) && getMainCircuit(arr) == 0);
+
+    // a subcircuit which is not valid must not hide the rest
+    {
+        wxLogNull noLog;
+        arr.clear();
+        CHECK(parser.parse(arr, "R1 a 0 1\n.subckt bad a\n?1 a\n.ends\n.end") && arr.size() == 1);
+    }
 
     // the first line can be a device without a specific symbol
     wxLogNull noLog;
@@ -630,7 +650,7 @@ static void testLTspice()
     svCircuit ckt;
     const auto convert = [&](const char* body) {
         svCircuitArray arr;
-        CHECK(svParserSPICE().parse(arr, body) && arr.size() == 1);
+        CHECK(svParserSPICE().parse(arr, body) && !arr.empty());
         arr.at(0).placeDevices(SVPA_PLACE_NON_OVERLAPPED);
         ckt = arr[0];
         CHECK(checkLTspice(ckt).empty());
@@ -754,7 +774,7 @@ static void testFiles(const wxString& root)
     {
         svCircuitArray arr;
         const bool ok = svParserSPICE().load(arr, (root + "/" + file).ToStdString());
-        if (!ok || arr.size() != 1 || (devices > 0 && arr[0].getDevices().size() != devices))
+        if (!ok || arr.empty() || (devices > 0 && arr[0].getDevices().size() != devices))
         {
             g_failures++;
             printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", file, ok,
@@ -762,7 +782,8 @@ static void testFiles(const wxString& root)
             continue;
         }
 
-        testLayout(file, arr[0]);
+        for (auto& circuit : arr)
+            testLayout(file, circuit);
         if (const size_t crossed = countCrossedLabels(arr[0]); crossed > maxCrossedLabels)
         {
             g_failures++;

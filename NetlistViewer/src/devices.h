@@ -1944,6 +1944,10 @@ public:
     bool isGeneric() const override { return m_id != 'X'; }
     svBaseDevice* clone() const override { return new svBlock(*this); }
 
+    //! Returns the name of the subcircuit; it's empty for the other devices.
+    std::string getSubcircuitName() const
+        { return isGeneric() ? "" : m_text; }
+
     //! Returns the (eventually shortened) name of the given pin.
     wxString getPinName(size_t idx) const;
 

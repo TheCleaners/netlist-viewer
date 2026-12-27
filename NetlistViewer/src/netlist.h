@@ -359,12 +359,22 @@ public:
     //! Loads a SPICE netlist; see parse().
     bool load(svCircuitArray& ret, const std::string& filename);
 
-    //! Parses the text of a SPICE netlist and returns its circuits.
-    //! If there are statements outside the .SUBCKT blocks (and these are not just some leftovers,
-    //! i.e. there are no .SUBCKT blocks or there is the .END statement), then only the
-    //! top-level circuit is returned, with the given name. Otherwise returns all the subcircuits.
+    //! Parses the text of a SPICE netlist and returns its circuits: the top-level one, with the
+    //! given name, followed by all the subcircuits.
+    //! The statements outside the .SUBCKT blocks are ignored if they are just some leftovers, i.e.
+    //! if they don't use any subcircuit and there isn't the .END statement.
     bool parse(svCircuitArray& ret, const wxString& netlist, const wxString& name = "netlist");
 };
 
+
+//! Returns the index of the subcircuit with the given name, or wxNOT_FOUND.
+int findCircuit(const svCircuitArray& circuits, const wxString& name);
+
+//! Returns the index of the most interesting circuit: it's the first one, unless it is just
+//! a small top-level circuit around a single subcircuit.
+size_t getMainCircuit(const svCircuitArray& circuits);
+
+//! Warns the user about the devices of the given circuit which are not completely supported.
+void warnAboutGenericDevices(const svCircuit& circuit);
 
 #endif      // _NETLIST_H_

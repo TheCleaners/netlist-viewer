@@ -218,17 +218,62 @@ static svSubcircuitMap parseSubcircuits(const wxArrayString& lines)
 static bool isDirective(const wxString& line)
     { return line.StartsWith(".") || line.Upper().StartsWith("K"); }
 
-//! Warns the user about the devices which are not completely supported.
-static void warnAboutGenericDevices(const svCircuitArray& circuits, const wxArrayString& lines)
+int findCircuit(const svCircuitArray& circuits, const wxString& name)
+{
+    const auto it = std::ranges::find_if(circuits, [&](const svCircuit& circuit) {
+        return name.IsSameAs(wxString(circuit.getName()), false /* SPICE is case insensitive */);
+    });
+    return it != circuits.end() ? int(it - circuits.begin()) : wxNOT_FOUND;
+}
+
+size_t getMainCircuit(const svCircuitArray& circuits)
+{
+    if (circuits.size() < 2)
+        return 0;
+
+    // the external pins are not real devices; only the subcircuits have them
+    const auto isPin = [](const svBaseDevice* device) { return device->getSPICEid() == 0; };
+    const auto& devices = circuits[0].getDevices();
+    if (std::ranges::any_of(devices, isPin))
+        return 0;
+
+    const svBlock* instance = nullptr;
+    for (const auto* device : devices)
+        if (device->getSPICEid() == 'X')
+        {
+            if (instance)
+                return 0;
+            instance = dynamic_cast<const svBlock*>(device);
+        }
+    if (!instance)
+        return 0;
+
+    const int idx = findCircuit(circuits, instance->getSubcircuitName());
+    if (idx <= 0)
+        return 0;
+    const auto& inner = circuits[idx].getDevices();
+    return inner.size() - std::ranges::count_if(inner, isPin) > devices.size() ? idx : 0;
+}
+
+void warnAboutGenericDevices(const svCircuit& circuit)
 {
     wxString boxes, couplings;
-    for (const auto& circuit : circuits)
-        for (const auto* device : circuit.getDevices())
-            if (device->isGeneric())
-                boxes += (boxes.empty() ? "" : ", ") + device->getReference();
-    for (const auto& line : lines)
-        if (line.Upper().StartsWith("K"))
+    for (const auto* device : circuit.getDevices())
+        if (device->isGeneric())
+            boxes += (boxes.empty() ? "" : ", ") + device->getReference();
+
+    // the directives of the top-level circuit include the definitions of the subcircuits
+    bool insideSubckt = false;
+    for (const wxString line : circuit.getDirectives())
+    {
+        const wxString statement = line.BeforeFirst(' ').Upper();
+        if (statement == ".SUBCKT")
+            insideSubckt = true;
+        else if (statement == ".ENDS")
+            insideSubckt = false;
+        else if (!insideSubckt && statement.StartsWith("K"))
             couplings += (couplings.empty() ? "" : ", ") + line.BeforeFirst(' ');
+    }
 
     if (!boxes.empty())
         wxLogWarning("There's no specific symbol for these devices, which are drawn as boxes: %s", boxes);
@@ -389,7 +434,8 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
     const bool usesSubcircuits = std::any_of(toplevel.begin(), toplevel.end(), [](const wxString& line) {
         return line.Upper().StartsWith("X");
     });
-    if (!toplevel.empty() && (subcktStart.empty() || foundEnd || usesSubcircuits))
+    const bool hasMainCircuit = !toplevel.empty() && (subcktStart.empty() || foundEnd || usesSubcircuits);
+    if (hasMainCircuit)
     {
         svCircuit circuit;
         if (!circuit.parseSPICESubCkt(toplevel, 0, toplevel.size()))
@@ -397,18 +443,24 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         circuit.setModels(models);
         circuit.setSubcircuits(subcircuits);
         circuit.setName(name.ToStdString());
-        directives.insert(directives.end(), subcktLines.begin(), subcktLines.end());
-        circuit.setDirectives(directives);
+
+        std::vector<std::string> allDirectives(directives);
+        allDirectives.insert(allDirectives.end(), subcktLines.begin(), subcktLines.end());
+        circuit.setDirectives(allDirectives);
         ret.push_back(circuit);
-        warnAboutGenericDevices(ret, toplevel);
-        return true;
     }
 
     for (size_t i=0; i<subcktStart.size(); i++)
     {
+        const std::vector<std::string> args = parseSubcktStatement(toparse[subcktStart[i]]);
         svCircuit sub;
         if (!sub.parseSPICESubCkt(toparse, subcktStart[i]+1, subcktEnd[i]))
-            return false;
+        {
+            if (!hasMainCircuit)
+                return false;
+            wxLogWarning("The contents of the subcircuit '%s' cannot be shown", args.empty() ? "" : args[0]);
+            continue;
+        }
         sub.setModels(models);
         sub.setSubcircuits(subcircuits);
 
@@ -417,8 +469,6 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
             if (isDirective(toparse[j]))
                 subDirectives.push_back(toparse[j].ToStdString());
         sub.setDirectives(subDirectives);
-
-        const std::vector<std::string> args = parseSubcktStatement(toparse[subcktStart[i]]);
         if (!args.empty())
             sub.setName(args[0]);
         for (const auto& node : args | std::views::drop(1))
@@ -427,7 +477,6 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         ret.push_back(sub);
     }
 
-    warnAboutGenericDevices(ret, toparse);
     return true;
 }
 

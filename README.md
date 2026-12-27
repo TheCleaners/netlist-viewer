@@ -18,6 +18,7 @@ The graphical representations helps to understand the electrical/electronic circ
 NetlistViewer --input circuit.cir --output circuit.png
 ```
 
+* View the subcircuits: choose one from the list in the toolbar, or double click its box in the schematic. When the main circuit is just a small one around a single subcircuit, the latter is shown first. From the command line, use `--circuit <name>`.
 * Export the schematic to LTspice (`File -> Export to LTspice...`), with the original values, models and analyses. From the command line, use an output file with the `.asc` extension:
 
 ```

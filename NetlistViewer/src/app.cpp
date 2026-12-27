@@ -39,7 +39,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <utility>
+#include <vector>
 
 // ----------------------------------------------------------------------------
 // constants
@@ -71,6 +74,7 @@ struct svHeadlessOptions
 {
     wxString inputPath;
     wxString outputPath;
+    wxString circuit;       // the circuit to show; if empty, it's chosen automatically
     bool showHelp = false;
 
     svHeadlessOptions() = default;
@@ -114,12 +118,13 @@ static void PrintCommandLineUsage(FILE* stream, const wxString& programName)
         wxT("Netlist Viewer\n")
         wxT("Usage:\n")
         wxT("  %s\n")
-        wxT("  %s --input <netlist> --output <image.png|schematic.asc>\n")
+        wxT("  %s --input <netlist> --output <image.png|schematic.asc> [--circuit <name>]\n")
         wxT("  %s --help\n")
         wxT("\n")
         wxT("Options:\n")
         wxT("  -i, --input <netlist>    SPICE/PSpice netlist to render.\n")
         wxT("  -o, --output <file>      PNG image or LTspice schematic (.asc) to create.\n")
+        wxT("  -c, --circuit <name>     Circuit or subcircuit to show, if there's more than one.\n")
         wxT("  -h, --help               Show this help.\n"),
         programName.c_str(), programName.c_str(), programName.c_str());
 }
@@ -164,6 +169,15 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
             }
             options->outputPath = argv[i];
         }
+        else if (arg == wxT("-c") || arg == wxT("--circuit"))
+        {
+            if (++i >= argc)
+            {
+                *error = wxT("Missing name after --circuit.");
+                return false;
+            }
+            options->circuit = argv[i];
+        }
         else
         {
             *error = wxString::Format(wxT("Unknown option: %s"), arg.c_str());
@@ -193,6 +207,7 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
 //! Saves the given netlist as an image or as a LTspice schematic, according to the extension.
 static bool ConvertNetlist(const wxString& inputPath,
                                const wxString& outputPath,
+                               const wxString& circuitName,
                                wxString* error)
 {
     wxFileName inputFile(inputPath);
@@ -217,13 +232,23 @@ static bool ConvertNetlist(const wxString& inputPath,
         return false;
     }
 
-    if (subcktArray.size() > 1)
+    const int index = circuitName.empty() ? (int)getMainCircuit(subcktArray) : findCircuit(subcktArray, circuitName);
+    if (index == wxNOT_FOUND || (circuitName.empty() && subcktArray.size() > 1))
     {
-        *error = wxT("Netlists containing multiple subcircuits are not supported yet.");
-        return false;
+        wxString names;
+        for (const auto& item : subcktArray)
+            names += wxT("\n  ") + wxString(item.getName());
+        if (index == wxNOT_FOUND)
+        {
+            *error = wxString::Format(wxT("There's no circuit named '%s'. The available ones are:%s"), circuitName, names);
+            return false;
+        }
+        wxFprintf(stderr, wxT("Showing the circuit '%s'. Use --circuit to choose another one:%s\n"),
+                  wxString(subcktArray[index].getName()), names);
     }
 
-    svCircuit& circuit = subcktArray[0];
+    svCircuit& circuit = subcktArray[index];
+    warnAboutGenericDevices(circuit);
     if (circuit.getDevices().empty())
     {
         *error = wxT("The netlist circuit does not contain any supported devices.");
@@ -391,6 +416,11 @@ public:
     void OnMouseDown(wxMouseEvent &event);
     void OnMouseUp(wxMouseEvent &event);
     void OnMouseWheel(wxMouseEvent &event);
+    void OnDoubleClick(wxMouseEvent &event);
+
+    //! Sets the function called when the user double clicks the instance of a subcircuit.
+    void SetSubcircuitHandler(std::function<void(const wxString&)> handler)
+        { m_subcircuitHandler = std::move(handler); }
 
     void SetCircuit(const svCircuit& ckt)
     { 
@@ -433,6 +463,7 @@ public:
     }
 
 private:        // misc vars
+    std::function<void(const wxString&)> m_subcircuitHandler;
     svCircuit m_ckt;
     unsigned int m_gridSize;
     wxPen m_gridPen;
@@ -484,8 +515,17 @@ public:
 
 private:
     //! Shows the circuit parsed from a SPICE netlist; returns false (after logging
-    //! an error) if the given array does not contain exactly one subcircuit.
+    //! an error) if the given array is empty.
     bool ShowParsedNetlist(svCircuitArray& subcktArray);
+
+    //! Changes the list of the available circuits; then ShowCircuit() must be called.
+    void SetCircuits(const svCircuitArray& circuits, bool placed);
+    void ShowCircuit(size_t idx);
+
+    svCircuitArray m_circuits;
+    std::vector<bool> m_placed;     // the circuits whose devices were already placed
+    int m_current = wxNOT_FOUND;
+    wxChoice* m_choice = nullptr;
 
     SpiceViewerCanvas* m_canvas;
 
@@ -545,7 +585,7 @@ bool SpiceViewerApp::OnInit()
 
         wxString error;
         const bool rendered =
-            ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, &error);
+            ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, headlessOptions.circuit, &error);
 
         if (!rendered)
         {
@@ -675,6 +715,21 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     // (it will get automatically linked to this frame and its size will be
     //  adjusted to fill the entire window)
     m_canvas = new SpiceViewerCanvas(this);
+    m_canvas->SetSubcircuitHandler([this](const wxString& name) {
+        if (const int idx = findCircuit(m_circuits, name); idx != wxNOT_FOUND)
+            ShowCircuit(idx);
+        else
+            SetStatusText("The subcircuit " + name + " is not defined in this netlist");
+    });
+
+    // the list of the circuits in the current netlist
+    wxToolBar *toolBar = CreateToolBar();
+    m_choice = new wxChoice(toolBar, wxID_ANY, wxDefaultPosition, wxSize(300, -1));
+    m_choice->SetToolTip("The circuit to show; double click a subcircuit to open it");
+    m_choice->Disable();
+    m_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent& event) { ShowCircuit(event.GetSelection()); });
+    toolBar->AddControl(m_choice);
+    toolBar->Realize();
 }
 
 void SpiceViewerFrame::OnShowGrid(wxCommandEvent& event)
@@ -732,18 +787,48 @@ bool SpiceViewerFrame::ShowParsedNetlist(svCircuitArray& subcktArray)
         return false;
     }
 
-    if (subcktArray.size() > 1)
+    SetCircuits(subcktArray, false);
+    ShowCircuit(getMainCircuit(m_circuits));
+    return true;
+}
+
+void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed)
+{
+    m_circuits = circuits;
+    m_placed.assign(circuits.size(), placed);
+    m_current = wxNOT_FOUND;
+
+    m_choice->Clear();
+    for (const auto& circuit : circuits)
+        m_choice->Append(circuit.getName());
+    m_choice->Enable(circuits.size() > 1);
+}
+
+void SpiceViewerFrame::ShowCircuit(size_t idx)
+{
+    if (std::cmp_equal(idx, m_current))
+        return;
+
+    // the user may have moved some devices
+    if (m_current != wxNOT_FOUND)
+        m_circuits[m_current] = m_canvas->GetCircuit();
+    m_current = idx;
+
+    // there can be a lot of subcircuits: place their devices only when needed
+    svCircuit& circuit = m_circuits[idx];
+    if (!m_placed[idx])
     {
-        wxLogError("Sorry: multi-subcircuits not supported yet...");
-        return false;
+        circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+        m_placed[idx] = true;
+        warnAboutGenericDevices(circuit);
     }
 
-    subcktArray[0].placeDevices(SVPA_PLACE_NON_OVERLAPPED);
-    m_canvas->SetCircuit(subcktArray[0]);
-    SetTitle(wxString::Format("Netlist Viewer [%s]", subcktArray[0].getName()));
-
+    m_canvas->SetCircuit(circuit);
+    m_canvas->Scroll(0, 0);
+    m_choice->SetSelection(idx);
+    SetTitle(wxString::Format("Netlist Viewer [%s]", circuit.getName()));
+    SetStatusText(m_circuits.size() > 1 ? wxString::Format("Circuit %zu of %zu", idx+1, m_circuits.size()) : wxString());
     Refresh();
-    return true;
 }
 
 void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
@@ -767,10 +852,8 @@ void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
             // read class state from archive
             svCircuit ckt;
             ia >> ckt;
-            m_canvas->SetCircuit(ckt);
-
-            SetTitle(wxString::Format("Netlist Viewer [%s]", ckt.getName()));
-            Refresh();
+            SetCircuits({ ckt }, true);
+            ShowCircuit(0);
         } 
         catch (const std::exception& e)
         {
@@ -872,6 +955,7 @@ wxBEGIN_EVENT_TABLE(SpiceViewerCanvas, wxScrolledCanvas)
 
     // left&right mouse buttons:
     EVT_LEFT_DOWN(SpiceViewerCanvas::OnMouseDown)
+    EVT_LEFT_DCLICK(SpiceViewerCanvas::OnDoubleClick)
     EVT_LEFT_UP(SpiceViewerCanvas::OnMouseUp)
     EVT_RIGHT_UP(SpiceViewerCanvas::OnMouseUp)
 wxEND_EVENT_TABLE()
@@ -1011,6 +1095,24 @@ void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
         m_pDraggedDev->rotateClockwise();
         MoveDraggedDevice(m_pDraggedDev->getGridPosition());
     }
+}
+
+void SpiceViewerCanvas::OnDoubleClick(wxMouseEvent &event)
+{
+    wxClientDC dc(this);
+    DoPrepareDC(dc);
+
+    const int idx = m_ckt.hitTest(event.GetLogicalPosition(dc), m_gridSize, m_gridSize/5 /* tolerance in px */);
+    if (idx == wxNOT_FOUND || !m_subcircuitHandler)
+        return;
+
+    const auto* block = dynamic_cast<const svBlock*>(m_ckt.getDevices().at(idx));
+    if (!block || block->getSubcircuitName().empty())
+        return;
+
+    // NOTE: the handler can replace the current circuit
+    StopDragging();
+    m_subcircuitHandler(block->getSubcircuitName());
 }
 
 void SpiceViewerCanvas::OnMouseWheel(wxMouseEvent &event)
