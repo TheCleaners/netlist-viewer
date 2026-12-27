@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <ranges>
 #include <set>
 #include <string>
 #include <string_view>
@@ -542,11 +543,12 @@ static void testLayout(const wxString& name, svCircuit& ckt)
 //! Returns the number of devices whose description has a wire over it.
 static size_t countCrossedLabels(const svCircuit& ckt)
 {
-    return std::ranges::count_if(ckt.getDevices(), [&](const svBaseDevice* device) {
+    return size_t(std::ranges::count_if(std::views::iota(size_t(0), ckt.getDevices().size()), [&](size_t i) {
+        const svBaseDevice* device = ckt.getDevices()[i];
         if (device->getSPICEid() == 0)
             return false;
 
-        wxRect2DDouble text = device->getTextRect();
+        wxRect2DDouble text = device->getTextRect(ckt.getTextPlacements()[i]);
         text.Inset(0.1, 0.1);
         return std::ranges::any_of(ckt.getRoutes(), [&](const svNetRoute& net) {
             return std::ranges::any_of(net.edges, [&](const svGridEdge& e) {
@@ -554,7 +556,7 @@ static size_t countCrossedLabels(const svCircuit& ckt)
                        e.first.y <= text.GetBottom() && e.second.y >= text.GetTop();
             });
         });
-    });
+    }));
 }
 
 //! Moves some devices like the user does with the mouse and checks the wires at every step.
@@ -788,7 +790,7 @@ static void testFlatten()
     CHECK(groups.size() == 4);
     for (size_t i=0; i<groups.size(); i++)
         for (size_t j=i+1; j<groups.size(); j++)
-            CHECK(!flat.getGroupArea(groups[i]).Intersects(flat.getGroupArea(groups[j])));
+            CHECK(!flat.getGroupAreas()[i].Intersects(flat.getGroupAreas()[j]));
 }
 
 static void testPowerNodes()
@@ -916,8 +918,8 @@ static void testFiles(const wxString& root)
         TestFile{ "tests/test_passives.cir", 4, 0 },
         TestFile{ "tests/test_sources.cir", 6, 0 },
         TestFile{ "tests/test_transistors.cir", 5, 0 },
-        TestFile{ "examples/AD8099.ckt", 44, 2 },
-        TestFile{ "examples/THS4031.ckt", 49, 3 },
+        TestFile{ "examples/AD8099.ckt", 44, 0 },
+        TestFile{ "examples/THS4031.ckt", 49, 1 },
         TestFile{ "tests/layout/bridge-rectifier.cir", 0, 0 },
         TestFile{ "tests/layout/common-emitter.cir", 0, 0 },
         TestFile{ "tests/layout/differential-pair.cir", 0, 0 },
@@ -943,6 +945,7 @@ static void testFiles(const wxString& root)
             const svCircuit flat = flattenCircuit(arr, 0);
             CHECK(flat.getGroups().size() > 0);
             CHECK(checkLayout(flat).empty() && checkLTspice(flat).empty());
+            CHECK(countCrossedLabels(flat) == 0);
         }
         if (const size_t crossed = countCrossedLabels(arr[0]); crossed > maxCrossedLabels)
         {

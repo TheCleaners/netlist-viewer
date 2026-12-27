@@ -8,6 +8,7 @@
 #include <wx/tokenzr.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -18,6 +19,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "router.h"
 #include "flatten.h"
 
 namespace
@@ -47,7 +49,12 @@ class Flattener
     Names m_models;             //!< The definitions of the models, by uppercase name.
 
     // the result
-    struct Item { wxPoint pos; svRotation rotation; };
+    struct Item
+    {
+        wxPoint pos;
+        svRotation rotation;
+        std::vector<std::pair<wxString, wxPoint>> terminals = {};   // only those connected by wires
+    };
     wxArrayString m_lines;      //!< The devices, in SPICE syntax.
     std::vector<Item> m_items;  //!< One for each line.
     std::vector<std::pair<svNode, Item>> m_pins;
@@ -69,6 +76,11 @@ class Flattener
 
     void addDirectives(const std::vector<std::string>& directives, Scope& scope);
     Scope createScope(const svBlock& instance, const svCircuit& circuit, Scope& parent);
+
+    //! Chooses the positions of some subcircuits, already added at any position, so that the wires
+    //! are short. The first area is the one of the other devices, which can be empty.
+    struct Block { size_t firstItem, lastItem; wxRect area; };
+    wxRect placeBlocks(std::vector<Block> blocks, wxRect area, size_t firstItem);
 
     //! Adds the contents of a circuit and returns their area.
     wxRect addCircuit(size_t idx, Scope& scope, std::vector<size_t>& path);
@@ -339,6 +351,7 @@ Scope Flattener::createScope(const svBlock& instance, const svCircuit& circuit, 
 wxRect Flattener::addCircuit(size_t idx, Scope& scope, std::vector<size_t>& path)
 {
     path.push_back(idx);
+    const size_t firstOwnItem = m_items.size();
     const svCircuit& circuit = getPlacedCircuit(idx);
 
     struct Child { const svBlock* instance; size_t circuit; };
@@ -372,11 +385,16 @@ wxRect Flattener::addCircuit(size_t idx, Scope& scope, std::vector<size_t>& path
         }
 
         wxString line = getDevice(device->getReference(), scope);
-        for (const svNode& node : device->getNodes())
-            line += " " + getNode(node, scope);
+        Item& added = m_items.emplace_back(item);
+        for (unsigned int i=0; i<device->getNodesCount(); i++)
+        {
+            const wxString node = getNode(device->getNode(i), scope);
+            line += " " + node;
+            if (const svNode name = node.Lower().ToStdString(); name != svGroundNode && !isPowerNode(name))
+                added.terminals.emplace_back(node.Lower(), item.pos + device->getRelativeGridNodePosition(i));
+        }
         line += " " + convertParameters(*device, scope);
         m_lines.push_back(line.Trim());
-        m_items.push_back(item);
         empty = false;
     }
 
@@ -388,10 +406,7 @@ wxRect Flattener::addCircuit(size_t idx, Scope& scope, std::vector<size_t>& path
                       wxPoint(std::ceil(drawn.GetRight()), std::ceil(drawn.GetBottom())));
     }
 
-    // add the subcircuits at the origin, then arrange them in rows on the right of the other devices
-    struct Block { size_t firstItem, lastItem; wxRect area; };
     std::vector<Block> blocks;
-    double total = double(area.width)*area.height;
     for (const Child& child : children)
     {
         const svCircuit& contents = getPlacedCircuit(child.circuit);
@@ -406,31 +421,122 @@ wxRect Flattener::addCircuit(size_t idx, Scope& scope, std::vector<size_t>& path
         blocks.push_back({ firstItem, m_items.size(), innerArea });
         for (size_t i=firstItem; i<m_items.size(); i++)
             m_groups[group].devices.push_back(i);
-        total += double(innerArea.width + GAP)*(innerArea.height + GAP);
     }
-
-    const wxRect own = area;
-    const int maxWidth = std::max<int>(own.width, 1.6*std::sqrt(total));
-    wxPoint next(empty ? 0 : own.GetRight() + 1 + GAP, own.y);
-    int rowBottom = own.y;
-    for (const Block& block : blocks)
-    {
-        if (next.x > own.x && next.x + block.area.width > own.x + maxWidth && rowBottom > next.y)
-        {
-            next.y = rowBottom + GAP;
-            next.x = empty || next.y > own.GetBottom() + GAP ? own.x : own.GetRight() + 1 + GAP;
-        }
-
-        const wxPoint offset = next - block.area.GetTopLeft();
-        for (size_t i=block.firstItem; i<block.lastItem; i++)
-            m_items[i].pos += offset;
-        const wxRect placed(next, block.area.GetSize());
-        area = area.IsEmpty() ? placed : area.Union(placed);
-        next.x = placed.GetRight() + 1 + GAP;
-        rowBottom = std::max(rowBottom, placed.GetBottom() + 1);
-    }
-
     path.pop_back();
+    return placeBlocks(std::move(blocks), area, firstOwnItem);
+}
+
+wxRect Flattener::placeBlocks(std::vector<Block> blocks, wxRect area, size_t firstItem)
+{
+    // the terminals already placed, for each node
+    std::map<wxString, std::vector<wxPoint>> placed;
+    const auto addTerminals = [&](size_t first, size_t last) {
+        for (size_t i=first; i<last; i++)
+            for (const auto& [node, pos] : m_items[i].terminals)
+                placed[node].push_back(pos);
+    };
+    addTerminals(firstItem, blocks.empty() ? m_items.size() : blocks.front().firstItem);
+
+    constexpr double COST_LEFT = 15;            // the schematics are read from left to right
+    constexpr size_t MAX_NEIGHBOURS = 20;       // to be fast also when there are a lot of blocks
+    std::vector<wxRect> areas;
+    if (!area.IsEmpty())
+        areas.push_back(area);
+    while (!blocks.empty())
+    {
+        // start from the block with more connections to the others
+        const auto countConnections = [&](const Block& block) {
+            std::set<wxString> nodes;
+            for (size_t i=block.firstItem; i<block.lastItem; i++)
+                for (const auto& [node, pos] : m_items[i].terminals)
+                    if (placed.contains(node))
+                        nodes.insert(node);
+            return nodes.size();
+        };
+        const auto next = std::ranges::max_element(blocks, {}, countConnections);
+        const Block block = *next;
+        blocks.erase(next);
+
+        std::map<wxString, std::vector<wxPoint>> shared;    // the terminals of this block
+        for (size_t i=block.firstItem; i<block.lastItem; i++)
+            for (const auto& [node, pos] : m_items[i].terminals)
+                if (placed.contains(node))
+                    shared[node].push_back(pos - block.area.GetTopLeft());
+
+        const wxSize size = block.area.GetSize();
+        wxPoint best(0, 0);
+        double bestCost = INFINITY;
+        const auto tryPosition = [&](const wxPoint& pos) {
+            const wxRect candidate(pos, size);
+            if (std::ranges::any_of(areas, [&](const wxRect& other) { return other.Intersects(wxRect(candidate).Inflate(GAP - 1)); }))
+                return;
+
+            // prefer the compact schematics, a bit larger than tall
+            const wxRect total = area.IsEmpty() ? candidate : wxRect(area).Union(candidate);   // NOTE: Union() changes its object
+            double cost = std::max(total.width/1.6, double(total.height)) + 0.1*(total.width + total.height);
+            if (!area.IsEmpty() && pos.x < area.x)
+                cost += COST_LEFT;
+            for (const auto& [node, terminals] : shared)
+            {
+                int distance = INT_MAX;
+                for (const wxPoint& a : terminals)
+                    for (const wxPoint& b : placed[node])
+                        distance = std::min(distance, std::abs(pos.x + a.x - b.x) + std::abs(pos.y + a.y - b.y));
+                cost += distance;
+            }
+            if (cost < bestCost)
+            {
+                bestCost = cost;
+                best = pos;
+            }
+        };
+
+        // try to put it near each of the other ones, possibly with a straight wire
+        if (areas.empty())
+            tryPosition(wxPoint(0, 0));
+        std::set<int> alignedX, alignedY;
+        for (const auto& [node, terminals] : shared)
+        {
+            const wxPoint& last = placed[node].back();
+            for (const wxPoint& pt : { terminals.front(), terminals.back() })
+            {
+                alignedX.insert({ last.x - pt.x, placed[node].front().x - pt.x });
+                alignedY.insert({ last.y - pt.y, placed[node].front().y - pt.y });
+            }
+        }
+        for (size_t i=0; i<areas.size(); i++)
+        {
+            if (i > 0 && i + MAX_NEIGHBOURS < areas.size())
+                continue;
+            const wxRect& other = areas[i];
+            std::set<int> xs(alignedX), ys(alignedY);
+            xs.insert({ other.x, other.x + (other.width - size.x)/2, other.x + other.width - size.x });
+            ys.insert({ other.y, other.y + (other.height - size.y)/2, other.y + other.height - size.y });
+            for (const int y : ys)
+            {
+                tryPosition(wxPoint(other.x + other.width + GAP, y));
+                tryPosition(wxPoint(other.x - GAP - size.x, y));
+            }
+            for (const int x : xs)
+            {
+                tryPosition(wxPoint(x, other.y + other.height + GAP));
+                tryPosition(wxPoint(x, other.y - GAP - size.y));
+            }
+        }
+        if (bestCost == INFINITY)       // there's always some space on the right of everything
+            best = wxPoint(area.x + area.width + GAP, area.y);
+
+        const wxPoint offset = best - block.area.GetTopLeft();
+        for (size_t i=block.firstItem; i<block.lastItem; i++)
+        {
+            m_items[i].pos += offset;
+            for (auto& [node, pos] : m_items[i].terminals)
+                pos += offset;
+        }
+        addTerminals(block.firstItem, block.lastItem);
+        areas.emplace_back(best, size);
+        area = area.IsEmpty() ? areas.back() : area.Union(areas.back());
+    }
     return area;
 }
 

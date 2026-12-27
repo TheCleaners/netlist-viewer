@@ -239,15 +239,6 @@ wxRect2DDouble svBlock::getBodyRect() const
     return wxRect2DDouble(e.left + dx, e.top + dy, e.right - e.left - 2*dx, e.bottom - e.top - 2*dy);
 }
 
-wxRect2DDouble svBlock::getTextRect() const
-{
-    // see svBaseDevice::getTextRect()
-    const wxRect2DDouble body = getBodyRect();
-    const double width = 0.19 * std::max(getReference().size(), getDescription().size());
-    return wxRect2DDouble(m_position.x + body.GetCentre().m_x - width/2,
-                          m_position.y + body.GetTop() - 1.2, width, 1);
-}
-
 wxRect svBlock::getRealBoundingBox(unsigned int gridSpacing) const
 {
     // NOTE: the body and the pins

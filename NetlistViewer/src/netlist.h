@@ -39,6 +39,7 @@
 class svBaseDevice;
 class svCircuit;
 struct svNetRoute;
+struct svTextPlacement;
 
 using svUGraph = boost::adjacency_matrix<boost::undirectedS>;
 using svNode = std::string;
@@ -222,6 +223,12 @@ class svCircuit
     mutable std::vector<svNetRoute> m_routes;
     mutable std::vector<int> m_routedPositions;
 
+    //! What depends on the wires: it's computed by getRoutes() too.
+    mutable std::vector<svTextPlacement> m_textPlacements;
+    mutable std::vector<wxRect2DDouble> m_groupAreas;
+    void placeTexts() const;
+    void updateGroupAreas() const;
+
     //! Are m_routes the best ones or just the result of a fast update?
     mutable bool m_bestRoutes = false;
     bool m_fastRouting = false;
@@ -314,12 +321,17 @@ public:     // node & device management functions
         { return m_directives; }
 
     void setGroups(const std::vector<svDeviceGroup>& groups)
-        { m_groups = groups; }
+        { m_groups = groups; m_routedPositions.clear(); }
     const std::vector<svDeviceGroup>& getGroups() const
         { return m_groups; }
 
-    //! Returns the area (in grid units) of the frame around the given devices.
-    wxRect2DDouble getGroupArea(const svDeviceGroup& group) const;
+    //! Returns the areas (in grid units) of the frames of the groups.
+    const std::vector<wxRect2DDouble>& getGroupAreas() const
+        { getRoutes(); return m_groupAreas; }
+
+    //! Returns where to write the text of each device, so that it isn't crossed by the wires.
+    const std::vector<svTextPlacement>& getTextPlacements() const
+        { getRoutes(); return m_textPlacements; }
 
     void setDefinition(const svSubcircuitDefinition& definition)
         { m_definition = definition; }

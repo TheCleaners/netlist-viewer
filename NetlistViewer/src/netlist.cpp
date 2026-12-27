@@ -1066,6 +1066,8 @@ const svNetRouteArray& svCircuit::getRoutes() const
         m_bestRoutes = !m_fastRouting || m_routes.empty();
         m_routes = m_bestRoutes ? routeNets(m_devices) : updateRoutes(m_devices, m_routes);
         m_routedPositions = std::move(positions);
+        placeTexts();
+        updateGroupAreas();
     }
     return m_routes;
 }
@@ -1822,26 +1824,50 @@ static void drawNetName(wxGraphicsContext* gc, const svNetRoute& net, unsigned i
     }
 }
 
+static bool isCrossedByWires(const wxRect2DDouble& text, const svNetRouteArray& nets)
+{
+    return std::ranges::any_of(nets, [&](const svNetRoute& net) {
+        return std::ranges::any_of(net.edges, [&](const svGridEdge& e) {
+            return e.first.x <= text.GetRight() && e.second.x >= text.GetLeft() &&
+                   e.first.y <= text.GetBottom() && e.second.y >= text.GetTop();
+        });
+    });
+}
+
 void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedDevice) const
 {
     // the areas where the names of the nets cannot be written
     std::vector<wxRect2DDouble> obstacles;
 
+    const std::vector<svTextPlacement>& texts = getTextPlacements();
+    const std::vector<wxRect2DDouble>& frames = getGroupAreas();
+
     // draw the frames of the groups
     gc->SetTransform(gc->CreateMatrix());
     gc->SetBrush(*wxTRANSPARENT_BRUSH);
     const wxColour frameColour(110, 130, 170);
-    for (const auto& group : m_groups)
+    for (size_t i=0; i<m_groups.size(); i++)
     {
-        const wxRect2DDouble area = getGroupArea(group);
+        const wxRect2DDouble& area = frames[i];
+        if (area.IsEmpty())
+            continue;
         gc->SetPen(wxPen(frameColour, 1, wxPENSTYLE_SHORT_DASH));
         gc->DrawRectangle(area.m_x*gridSize, area.m_y*gridSize, area.m_width*gridSize, area.m_height*gridSize);
 
         gc->SetFont(getSchematicFont(gridSize), frameColour);
         wxDouble w = 0, h = 0;
-        gc->GetTextExtent(group.name, &w, &h);
-        const wxRect2DDouble text(std::round(area.m_x*gridSize), std::round(area.m_y*gridSize - h - 2), w, h);
-        gc->DrawText(group.name, text.m_x, text.m_y);
+        gc->GetTextExtent(m_groups[i].name, &w, &h);
+        wxRect2DDouble text(std::round(area.m_x*gridSize), std::round(area.m_y*gridSize - h - 2), w, h);
+
+        // the title can be moved along the frame to avoid the wires
+        const double maxX = area.GetRight()*gridSize - w;
+        const wxRect2DDouble original(text);
+        while (text.m_x <= maxX && isCrossedByWires(wxRect2DDouble(text.m_x/gridSize, text.m_y/gridSize,
+                                                                    w/gridSize, h/gridSize), getRoutes()))
+            text.m_x += gridSize*0.5;
+        if (text.m_x > maxX)
+            text = original;
+        gc->DrawText(m_groups[i].name, std::round(text.m_x), text.m_y);
         obstacles.push_back(text);
     }
 
@@ -1851,7 +1877,8 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
     gc->SetFont(getSchematicFont(gridSize), *wxBLACK);
     for (size_t i=0; i<m_devices.size(); i++)
     {
-        obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, std::cmp_equal(selectedDevice, i) ? selected : normal));
+        obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, std::cmp_equal(selectedDevice, i) ? selected : normal,
+                                                       texts[i]));
 
         const wxRect body = m_devices[i]->getRealBoundingBox(gridSize);
         obstacles.emplace_back(body.x, body.y, body.width, body.height);
@@ -1923,7 +1950,7 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
 }
 
 //! Adds to the given area the one of a device with its text and its markers.
-static void includeDevice(wxRect2DDouble& area, const svBaseDevice* device)
+static void includeDevice(wxRect2DDouble& area, const svBaseDevice* device, const svTextPlacement& text)
 {
     // there can be a marker near each pin, with the symbol of the ground or a name
     const wxPoint pos = device->getGridPosition();
@@ -1936,27 +1963,151 @@ static void includeDevice(wxRect2DDouble& area, const svBaseDevice* device)
     }
     area.Union(wxPoint2DDouble(pos.x + device->getLeftmostGridNodePosition(), pos.y + device->getTopmostGridNodePosition()));
     area.Union(wxPoint2DDouble(pos.x + device->getRightmostGridNodePosition(), pos.y + device->getBottommostGridNodePosition()));
-    area.Union(device->getTextRect());
+    area.Union(device->getTextRect(text));
 }
 
-wxRect2DDouble svCircuit::getGroupArea(const svDeviceGroup& group) const
+void svCircuit::updateGroupAreas() const
 {
-    if (group.devices.empty())
-        return wxRect2DDouble();
+    m_groupAreas.assign(m_groups.size(), wxRect2DDouble());
+    if (m_groups.empty())
+        return;
 
-    const wxPoint first = m_devices[group.devices[0]]->getGridPosition();
-    wxRect2DDouble ret(first.x, first.y, 0, 0);
-    for (size_t idx : group.devices)
-        includeDevice(ret, m_devices[idx]);
+    // NOTE: the inner groups follow the one which contains them
+    const auto contains = [](const svDeviceGroup& a, const svDeviceGroup& b) {
+        return !b.devices.empty() && std::ranges::includes(a.devices, b.devices);
+    };
+    std::vector<int> depth(m_groups.size(), 0);     // how many groups are nested inside each one
+    for (size_t i=m_groups.size(); i-- > 0; )
+        for (size_t j=i+1; j<m_groups.size(); j++)
+            if (contains(m_groups[i], m_groups[j]))
+                depth[i] = std::max(depth[i], depth[j] + 1);
 
-    // leave some space around the frames of the inner groups, which have a subset of these devices
-    double margin = 0.5;
-    for (const auto& other : m_groups)
-        if (&other > &group && other.devices.size() <= group.devices.size() && !other.devices.empty() &&
-            other.devices.front() >= group.devices.front() && other.devices.back() <= group.devices.back())
-            margin = std::min(margin + 0.3, 1.1);
-    ret.Inset(-margin, -margin);
-    return ret;
+    std::map<svNode, std::vector<size_t>> users;    // the devices connected to each node
+    for (size_t i=0; i<m_devices.size(); i++)
+        for (const auto& node : m_devices[i]->getNodes())
+            users[node].push_back(i);
+
+    for (size_t i=0; i<m_groups.size(); i++)
+    {
+        const auto& devices = m_groups[i].devices;
+        if (devices.empty())
+            continue;
+
+        const wxPoint first = m_devices[devices[0]]->getGridPosition();
+        wxRect2DDouble area(first.x, first.y, 0, 0);
+        for (size_t idx : devices)
+            includeDevice(area, m_devices[idx], m_textPlacements[idx]);
+
+        // the wires between these devices should be inside, unless they go very far
+        const double MAX_DISTANCE = 1;
+        const double left = area.GetLeft() - MAX_DISTANCE, right = area.GetRight() + MAX_DISTANCE,
+                     top = area.GetTop() - MAX_DISTANCE, bottom = area.GetBottom() + MAX_DISTANCE;
+        for (const auto& net : m_routes)
+            if (std::ranges::includes(devices, users[net.node]))
+                for (const auto& [from, to] : net.edges)
+                    for (const wxPoint& pt : { from, to })
+                        if (pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom)
+                            area.Union(wxPoint2DDouble(pt.x, pt.y));
+
+        // the frames must not be over the wires, which have integer coordinates, or over the inner
+        // frames; the titles of the inner ones need some space too
+        const double margin = 0.1*std::min(depth[i], 4);
+        const auto before = [](double x) { return std::ceil(x - 0.2 - 0.5) - 0.5; };
+        const double x1 = before(area.GetLeft()) - margin, y1 = before(area.GetTop()) - margin - depth[i]*0.5,
+                     x2 = -before(-area.GetRight()) + margin, y2 = -before(-area.GetBottom()) + margin;
+        m_groupAreas[i] = wxRect2DDouble(x1, y1, x2 - x1, y2 - y1);
+    }
+}
+
+//! Returns true if the two areas have at least a point in common; they can also be just lines.
+static bool areOverlapped(const wxRect2DDouble& a, const wxRect2DDouble& b)
+{
+    return a.GetLeft() <= b.GetRight() && b.GetLeft() <= a.GetRight() &&
+           a.GetTop() <= b.GetBottom() && b.GetTop() <= a.GetBottom();
+}
+
+void svCircuit::placeTexts() const
+{
+    // the things which can be under a text and how bad it is
+    struct Obstacle { wxRect2DDouble area; int cost; size_t device; };
+    constexpr int COST_WIRE = 10, COST_SYMBOL = 40, COST_TEXT = 50, COST_OUTSIDE = 1000;
+    std::vector<Obstacle> obstacles;
+    const auto addLine = [&obstacles](const wxPoint& a, const wxPoint& b) {
+        obstacles.push_back({ wxRect2DDouble(std::min(a.x, b.x), std::min(a.y, b.y), std::abs(a.x-b.x), std::abs(a.y-b.y)),
+                              COST_WIRE, size_t(wxNOT_FOUND) });
+    };
+    for (const auto& net : m_routes)
+        for (const auto& [from, to] : net.edges)
+            addLine(from, to);
+
+    m_textPlacements.clear();
+    for (size_t i=0; i<m_devices.size(); i++)
+    {
+        const svBaseDevice* device = m_devices[i];
+        m_textPlacements.push_back(device->getDefaultTextPlacement());
+
+        const wxPoint pos = device->getGridPosition();
+        wxRect2DDouble body = device->getTextAnchor();
+        body.Offset(wxPoint2DDouble(pos.x, pos.y));
+        body.Inset(body.m_width > 0 ? 0 : -0.25, body.m_height > 0 ? 0 : -0.25);
+        obstacles.push_back({ body, COST_SYMBOL, i });
+
+        for (unsigned int j=0; j<device->getNodesCount(); j++)
+        {
+            const svNode& node = device->getNode(j);
+            const bool power = isPowerNode(node);
+            if (node != svGroundNode && !power)
+                continue;
+            const wxPoint pt = pos + device->getRelativeGridNodePosition(j), dir = device->getRelativeGridNodeDirection(j);
+            const wxPoint marker = pt + dir;
+            addLine(pt, marker);
+            obstacles.push_back({ wxRect2DDouble(marker.x - 0.33, marker.y - 0.33, 0.66, 0.66), COST_SYMBOL, size_t(wxNOT_FOUND) });
+            if (power)
+            {
+                const double width = 0.22*node.size();
+                const wxPoint2DDouble center(marker.x + dir.x*(0.4 + width/2), marker.y + dir.y*0.6);
+                obstacles.push_back({ wxRect2DDouble(center.m_x - width/2, center.m_y - 0.25, width, 0.5),
+                                      COST_TEXT, size_t(wxNOT_FOUND) });
+            }
+        }
+    }
+
+    const auto getCost = [&](size_t idx, const svTextPlacement& placement) {
+        wxRect2DDouble text = m_devices[idx]->getTextRect(placement);
+        int cost = text.GetLeft() < 0 || text.GetTop() < 0 ? COST_OUTSIDE : 0;
+        text.Inset(0.02, 0.1);       // the wires can touch the border
+        for (const auto& [area, obstacleCost, device] : obstacles)
+            if (device != idx && areOverlapped(text, area))
+                cost += obstacleCost;
+        for (size_t i=0; i<m_devices.size(); i++)
+            if (i != idx && areOverlapped(text, m_devices[i]->getTextRect(m_textPlacements[i])))
+                cost += COST_TEXT;
+        return cost;
+    };
+
+    for (size_t i=0; i<m_devices.size(); i++)
+    {
+        if (m_devices[i]->getSPICEid() == 0)
+            continue;
+
+        int best = getCost(i, m_textPlacements[i]);
+        if (best == 0)
+            continue;
+
+        // try the similar positions first
+        const bool horizontal = m_textPlacements[i].isHorizontal();
+        using enum svTextSide;
+        const std::array sides = horizontal ? std::array{ Above, Below, Right, Left } : std::array{ Right, Left, Above, Below };
+        svTextPlacement chosen = m_textPlacements[i];
+        for (const svTextSide side : sides)
+            for (const int shift : { 0, 1, -1 })
+                if (const int cost = getCost(i, { side, shift }); cost < best)
+                {
+                    best = cost;
+                    chosen = { side, shift };
+                }
+        m_textPlacements[i] = chosen;
+    }
 }
 
 wxRect2DDouble svCircuit::getDrawnArea() const
@@ -1966,10 +2117,12 @@ wxRect2DDouble svCircuit::getDrawnArea() const
 
     const wxPoint first = m_devices[0]->getGridPosition();
     wxRect2DDouble ret(first.x, first.y, 0, 0);
-    for (const auto* device : m_devices)
-        includeDevice(ret, device);
-    for (const auto& group : m_groups)
-        ret.Union(getGroupArea(group));
+    const std::vector<svTextPlacement>& texts = getTextPlacements();
+    for (size_t i=0; i<m_devices.size(); i++)
+        includeDevice(ret, m_devices[i], texts[i]);
+    for (const auto& area : getGroupAreas())
+        if (!area.IsEmpty())
+            ret.Union(area);
     for (const auto& net : getRoutes())
         for (const auto& [from, to] : net.edges)
         {
@@ -2019,6 +2172,8 @@ void svCircuit::release()
     m_bb = wxRect(0, 0, 0, 0);
     m_routes.clear();
     m_routedPositions.clear();
+    m_textPlacements.clear();
+    m_groupAreas.clear();
     m_bestRoutes = m_fastRouting = false;
 }
 

@@ -15,6 +15,7 @@
 // ----------------------------------------------------------------------------
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -26,6 +27,38 @@
 // ----------------------------------------------------------------------------
 // svBaseDevice
 // ----------------------------------------------------------------------------
+
+//! The side of a device where its name and its value are written.
+enum class svTextSide { Above, Below, Right, Left };
+
+struct svTextPlacement
+{
+    svTextSide side = svTextSide::Above;
+    int shift = 0;      //!< Moves the text along that side: -1 is left/up, 1 is right/down.
+
+    bool operator==(const svTextPlacement&) const = default;
+
+    bool isHorizontal() const
+        { return side == svTextSide::Above || side == svTextSide::Below; }
+
+    //! Returns how to align the lines: 0 is left, 0.5 is center, 1 is right.
+    double getAlignment() const
+        { return isHorizontal() ? 0.5 - 0.5*shift : side == svTextSide::Left ? 1 : 0; }
+
+    //! Returns the top left corner of a text with the given size near the given area.
+    wxPoint2DDouble getPosition(const wxRect2DDouble& anchor, double width, double height, double gap, double grid) const
+    {
+        if (!isHorizontal())
+            return wxPoint2DDouble(side == svTextSide::Right ? anchor.GetRight() + gap : anchor.GetLeft() - gap - width,
+                                   anchor.GetTop() + (anchor.m_height - height)/2 + shift*grid*0.5);
+
+        // when it's shifted, the text doesn't touch a vertical wire at the end of the device
+        const double inside = 0.15*grid;
+        const double x = shift == 0 ? anchor.GetLeft() + (anchor.m_width - width)/2 :
+                         shift > 0 ? anchor.GetLeft() + inside : anchor.GetRight() - inside - width;
+        return wxPoint2DDouble(x, side == svTextSide::Above ? anchor.GetTop() - gap - height : anchor.GetBottom() + gap);
+    }
+};
 
 //! A basic SPICE device.
 class svBaseDevice
@@ -230,34 +263,41 @@ public:     // drawing functions
     //! and the pixel position 'y' is computed as: <tt>y = x*gridSpacing</tt>.
     virtual void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const = 0;
 
+    //! Returns the area (in grid units, relative to the first node) around which the text is written.
+    virtual wxRect2DDouble getTextAnchor() const
+        {
+            const int left = getLeftmostGridNodePosition(), top = getTopmostGridNodePosition();
+            return wxRect2DDouble(left, top, getRightmostGridNodePosition() - left, getBottommostGridNodePosition() - top);
+        }
+
+    //! Returns the best place for the text, when there's nothing else around.
+    virtual svTextPlacement getDefaultTextPlacement() const
+        {
+            // Tall parts read best with their annotation on the right.
+            // Horizontal parts keep the annotation centered above.
+            const wxRect2DDouble anchor = getTextAnchor();
+            return { anchor.m_height >= anchor.m_width ? svTextSide::Right : svTextSide::Above, 0 };
+        }
+
     //! Returns the area (in grid units) used by the text written by drawWithDesc().
-    virtual wxRect2DDouble getTextRect() const
+    wxRect2DDouble getTextRect() const
+        { return getTextRect(getDefaultTextPlacement()); }
+    wxRect2DDouble getTextRect(const svTextPlacement& placement) const
         {
             // the real size depends on the font: this is an approximation
             const double height = 1;
             const double width = 0.19 * std::max(getReference().size(), getDescription().size());
 
-            const double left = m_position.x + getLeftmostGridNodePosition(),
-                         right = m_position.x + getRightmostGridNodePosition(),
-                         top = m_position.y + getTopmostGridNodePosition(),
-                         bottom = m_position.y + getBottommostGridNodePosition();
-            if (bottom - top >= right - left)
-                return wxRect2DDouble(right + 0.3, (top+bottom-height)/2, width, height);
-            return wxRect2DDouble((left+right-width)/2, top - 0.3 - height, width, height);
-        }
-
-    //! Returns true if the text is written above this device rather than on its right.
-    virtual bool isTextAbove(unsigned int gridSpacing) const
-        {
-            // Tall parts read best with their annotation on the right.
-            // Horizontal parts keep the annotation centered above.
-            const wxRect bb = getRealBoundingBox(gridSpacing);
-            return bb.GetHeight() < bb.GetWidth();
+            wxRect2DDouble anchor = getTextAnchor();
+            anchor.Offset(wxPoint2DDouble(m_position.x, m_position.y));
+            const wxPoint2DDouble pt = placement.getPosition(anchor, width, height, 0.3, 1);
+            return wxRect2DDouble(pt.m_x, pt.m_y, width, height);
         }
 
     //! Draws this device annotating next to it also its value.
     //! Returns the area used by the text.
-    wxRect2DDouble drawWithDesc(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
+    wxRect2DDouble drawWithDesc(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen,
+                                const svTextPlacement& placement) const
         {
             draw(gc, gridSpacing, pen);
 
@@ -298,34 +338,26 @@ public:     // drawing functions
             // Leave enough white space that ref/value text never visually
             // merges with a component lead or body at the normal 40 px grid.
             const double gap = gridSpacing / 5.0;
-            double x = bb.GetLeft();
-            double y = bb.GetTop() - textH - gap;
-
-            const bool above = isTextAbove(gridSpacing);
-            if (!above)
-            {
-                x = bb.GetRight() + gap;
-                y = bb.GetTop() + (bb.GetHeight() - textH) / 2.0;
-            }
-            else
-            {
-                x = bb.GetLeft() + (bb.GetWidth() - textW) / 2.0;
-            }
+            const auto [x, top] = [&] {
+                const wxPoint2DDouble pt = placement.getPosition(wxRect2DDouble(bb.x, bb.y, bb.width, bb.height),
+                                                                 textW, textH, gap, gridSpacing);
+                return std::pair(pt.m_x, pt.m_y);
+            }();
 
             // the small texts are blurred if they are not aligned with the pixels
-            y = std::round(y);
+            double y = std::round(top);
             const wxRect2DDouble area(x, y, textW, textH);
             if (!name.empty())
             {
                 gc->SetFont(nameFont, *wxBLACK);
-                const double lineX = above ? x + (textW-nameW)/2.0 : x;
+                const double lineX = x + (textW-nameW)*placement.getAlignment();
                 gc->DrawText(name, std::round(lineX), y);
                 y = std::round(y + nameH + lineGap);
             }
             if (showDetail)
             {
                 gc->SetFont(detailFont, *wxBLACK);
-                const double lineX = above ? x + (textW-detailW)/2.0 : x;
+                const double lineX = x + (textW-detailW)*placement.getAlignment();
                 gc->DrawText(detail, std::round(lineX), y);
             }
             return area;
@@ -1965,8 +1997,8 @@ public:
     int getRightmostGridNodePosition() const override { return getExtents().right; }
     int getBottommostGridNodePosition() const override { return getExtents().bottom; }
 
-    wxRect2DDouble getTextRect() const override;
-    bool isTextAbove(unsigned int WXUNUSED(gridSpacing)) const override { return true; }
+    wxRect2DDouble getTextAnchor() const override { return getBodyRect(); }
+    svTextPlacement getDefaultTextPlacement() const override { return { svTextSide::Above, 0 }; }
     void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override;
     wxRect getRealBoundingBox(unsigned int gridSpacing) const override;
 };
