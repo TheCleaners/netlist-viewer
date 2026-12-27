@@ -27,6 +27,7 @@
 
 #include <wx/aboutdlg.h>
 #include <wx/dcbuffer.h>
+#include <wx/display.h>
 #include <wx/dcmemory.h>
 #include <wx/image.h>
 #include <wx/log.h>
@@ -622,11 +623,13 @@ private:
 
     void Execute(svCommand command);
     void SetSettings(const svSettings& settings);
+
+    //! The next dialogs will start from the folder of the given file.
+    void RememberFolder(const wxString& path);
     void OnKey(wxKeyEvent& event);
 
     svCircuitArray m_circuits;
     std::map<size_t, svCircuit> m_flatCircuits;     // those already shown in this way, by index
-    bool m_flat = false;
     std::vector<bool> m_placed;     // the circuits whose devices were already placed
     size_t m_firstMissing = 0;      // the first circuit which isn't defined
     std::vector<svHierarchyItem> m_hierarchy;
@@ -801,6 +804,42 @@ wxBEGIN_EVENT_TABLE(SpiceViewerFrame, wxFrame)
     EVT_MENU(SpiceViewer_About,       SpiceViewerFrame::OnAbout)
 wxEND_EVENT_TABLE()
 
+namespace
+{
+
+//! Keeps the position and the size of the window in the settings.
+#if wxCHECK_VERSION(3, 4, 0)
+class WindowGeometry : public wxTopLevelWindow::GeometryStore
+{
+public:
+    bool SaveValue(const wxString& name, int value) override
+        { return IsIgnored(name) || wxConfigBase::Get()->Write("Window/" + name, value); }
+    bool RestoreValue(const wxString& name, int* value) const override
+        { return !IsIgnored(name) && wxConfigBase::Get()->Read("Window/" + name, value); }
+
+    // needed only by Wayland
+    bool SaveString(const wxString& name, const wxString& value) override
+        { return wxConfigBase::Get()->Write("Window/" + name, value); }
+    bool RestoreString(const wxString& name, wxString* value) const override
+        { return wxConfigBase::Get()->Read("Window/" + name, value); }
+#else
+class WindowGeometry : public wxTopLevelWindow::GeometrySerializer
+{
+public:
+    bool SaveField(const wxString& name, int value) const override
+        { return IsIgnored(name) || wxConfigBase::Get()->Write("Window/" + name, value); }
+    bool RestoreField(const wxString& name, int* value) override
+        { return !IsIgnored(name) && wxConfigBase::Get()->Read("Window/" + name, value); }
+#endif
+
+private:
+    //! The program must never start minimized.
+    static bool IsIgnored(const wxString& name)
+        { return name.Lower().Contains("iconized"); }
+};
+
+} // namespace
+
 SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
                             : wxFrame(nullptr, wxID_ANY, title)
 {
@@ -913,12 +952,18 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
         m_settings.layout = m_panels.SavePerspective();
         m_settings.save(*wxConfigBase::Get());
+        WindowGeometry geometry;
+        SaveGeometry(geometry);
+        wxConfigBase::Get()->Flush();
         event.Skip();
     });
 
     Bind(wxEVT_CHAR_HOOK, &SpiceViewerFrame::OnKey, this);
     SetSettings(m_settings);
     SetClientSize(FromDIP(wxSize(1000, 700)));
+    WindowGeometry geometry;
+    if (RestoreToGeometry(geometry) && wxDisplay::GetFromWindow(this) == wxNOT_FOUND)
+        Centre();       // that monitor is not connected anymore
     m_canvas->SetFocus();
 }
 
@@ -927,9 +972,16 @@ void SpiceViewerFrame::SetSettings(const svSettings& settings)
     m_settings = settings;
     m_canvas->SetSettings(settings);
     GetMenuBar()->Check(SpiceViewer_FirstCommand + int(svCommand::ToggleGrid), settings.showGrid);
+    GetMenuBar()->Check(SpiceViewer_FirstCommand + int(svCommand::ToggleFlat), settings.flat);
     if (m_preferences)
         m_preferences->setSettings(settings);
     settings.save(*wxConfigBase::Get());
+}
+
+void SpiceViewerFrame::RememberFolder(const wxString& path)
+{
+    m_settings.folder = wxFileName(path).GetPath();
+    SetSettings(m_settings);
 }
 
 void SpiceViewerFrame::Execute(svCommand command)
@@ -956,8 +1008,8 @@ void SpiceViewerFrame::Execute(svCommand command)
     }
     case svCommand::ToggleFlat:
         SaveCurrentCircuit();
-        m_flat = !m_flat;
-        GetMenuBar()->Check(SpiceViewer_FirstCommand + int(command), m_flat);
+        m_settings.flat = !m_settings.flat;
+        SetSettings(m_settings);
         if (m_current != wxNOT_FOUND)
             DisplayCurrentCircuit();
         return;
@@ -1053,13 +1105,13 @@ void SpiceViewerFrame::OnKey(wxKeyEvent& event)
 
 void SpiceViewerFrame::OnOpenNetlist(wxCommandEvent& WXUNUSED(event))
 {
-    wxString defaultPath = wxFileName(wxStandardPaths::Get().GetExecutablePath()).GetPath();
     wxFileDialog 
-        openFileDialog(this, "Open a SPICE netlist or a LTspice schematic", defaultPath, "",
+        openFileDialog(this, "Open a SPICE netlist or a LTspice schematic", m_settings.folder, "",
                        FILTER_SPICENETLIST, wxFD_OPEN|wxFD_FILE_MUST_EXIST);
 
     if (openFileDialog.ShowModal() == wxID_CANCEL)
         return;     // the user changed idea...
+    RememberFolder(openFileDialog.GetPath());
     
     // proceed loading the file chosen by the user:
     auto circuits = LoadCircuits(openFileDialog.GetPath());
@@ -1152,7 +1204,7 @@ void SpiceViewerFrame::ShowCircuit(int item, bool addToHistory)
 bool SpiceViewerFrame::IsFlat() const
 {
     // the circuits without subcircuits are always the same
-    return m_flat && std::ranges::any_of(m_hierarchy, [this](const svHierarchyItem& item) {
+    return m_settings.flat && std::ranges::any_of(m_hierarchy, [this](const svHierarchyItem& item) {
         return item.parent == m_current;
     });
 }
@@ -1203,13 +1255,13 @@ void SpiceViewerFrame::DisplayCurrentCircuit()
 
 void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
 {
-    wxString defaultPath = wxFileName(wxStandardPaths::Get().GetExecutablePath()).GetPath();
     wxFileDialog 
-        openFileDialog(this, "Open NetlistViewer schematic", defaultPath, "",
+        openFileDialog(this, "Open NetlistViewer schematic", m_settings.folder, "",
                        FILTER_NETLISTVIEWERSCHEMATIC, wxFD_OPEN|wxFD_FILE_MUST_EXIST);
 
     if (openFileDialog.ShowModal() == wxID_CANCEL)
         return;     // the user changed idea...
+    RememberFolder(openFileDialog.GetPath());
 
     // proceed loading the file chosen by the user:
     std::ifstream ifs((const char*)openFileDialog.GetPath());
@@ -1239,11 +1291,12 @@ void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
 void SpiceViewerFrame::OnExportNVS(wxCommandEvent& WXUNUSED(event))
 {
     wxFileDialog 
-        saveFileDialog(this, "Save NetlistViewer schematic", "", "",
+        saveFileDialog(this, "Save NetlistViewer schematic", m_settings.folder, "",
                        "NetlistViewer schematic (*.nvs)|*.nvs", wxFD_SAVE|wxFD_OVERWRITE_PROMPT);
 
     if (saveFileDialog.ShowModal() == wxID_CANCEL)
         return;     // the user changed idea...
+    RememberFolder(saveFileDialog.GetPath());
 
     // save data to archive
     std::ofstream ofs((const char*)saveFileDialog.GetPath());
@@ -1279,10 +1332,11 @@ void SpiceViewerFrame::OnExportLTspice(wxCommandEvent& WXUNUSED(event))
     }
 
     wxFileDialog 
-        saveFileDialog(this, "Export LTspice schematic", "", circuit.getName() + ".asc",
+        saveFileDialog(this, "Export LTspice schematic", m_settings.folder, circuit.getName() + ".asc",
                        "LTspice schematic (*.asc)|*.asc", wxFD_SAVE|wxFD_OVERWRITE_PROMPT);
     if (saveFileDialog.ShowModal() == wxID_CANCEL)
         return;     // the user changed idea...
+    RememberFolder(saveFileDialog.GetPath());
 
     if (const auto result = saveAsLTspice(circuit, saveFileDialog.GetPath()); !result)
         wxLogError("Error while exporting the LTspice schematic: %s", result.error());

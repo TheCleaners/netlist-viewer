@@ -11,7 +11,9 @@
 #include <wx/aui/framemanager.h>
 #include <wx/cmdline.h>
 #include <wx/config.h>
+#include <wx/dataview.h>
 #include <wx/dcbuffer.h>
+#include <wx/display.h>
 #include <wx/filename.h>
 #include <wx/graphics.h>
 #include <wx/memconf.h>
@@ -330,7 +332,7 @@ void WindowTest::testUndo()
     drag(1, 1, false, false);
     open();
     CHECK(m_frame->m_moves.empty() && m_frame->m_movesDone == 0);
-    if (m_frame->m_flat)
+    if (m_frame->m_settings.flat)
         key('F');
 }
 
@@ -376,19 +378,55 @@ void WindowTest::testPreferences()
     if (!m_frame->m_preferences)
         return;
 
-    // change a key
-    auto* control = m_frame->m_preferences->m_keys[size_t(svCommand::ToggleGrid)];
-    wxKeyEvent event(wxEVT_CHAR_HOOK);
-    event.m_keyCode = 'H';
-    event.SetEventObject(control);
-    control->HandleWindowEvent(event);
+    // a key which is not used is accepted immediately...
+    const auto press = [&](svShortcutDialog& dialog, int code, int modifiers = 0) {
+        wxKeyEvent event(wxEVT_CHAR_HOOK);
+        event.m_keyCode = code;
+        event.SetShiftDown(modifiers & wxMOD_SHIFT);
+        event.SetControlDown(modifiers & wxMOD_CONTROL);
+        dialog.HandleWindowEvent(event);
+        processEvents(20);
+    };
+    auto* preferences = m_frame->m_preferences;
+    const auto shown = [&](svCommand command) { return preferences->m_keys->GetTextValue(int(command), 1); };
+    {
+        svShortcutDialog dialog(preferences, m_frame->m_settings, svCommand::ToggleGrid);
+        dialog.Show();
+        press(dialog, WXK_CONTROL);
+        CHECK(!dialog.m_accepted && dialog.m_modifiers == wxMOD_CONTROL);
+        press(dialog, WXK_F13 + 40);
+        CHECK(!dialog.m_accepted);
+        press(dialog, WXK_F1);              // used by the menu
+        CHECK(!dialog.m_accepted && !dialog.m_replace->IsEnabled());
+        press(dialog, 'Z', wxMOD_CONTROL);  // ...while the others must be confirmed
+        CHECK(!dialog.m_accepted && dialog.m_replace->IsEnabled());
+        press(dialog, 'H');
+        CHECK(dialog.m_accepted && dialog.getKey() == svKey{ 'H' });
+        preferences->setKey(svCommand::ToggleGrid, dialog.getKey());
+    }
+    CHECK(shown(svCommand::ToggleGrid) == "H");
+    preferences->setKey(svCommand::ToggleFlat, svKey{ 'Z', wxMOD_CONTROL });
+    CHECK(shown(svCommand::ToggleFlat) == "Ctrl+Z" && shown(svCommand::Undo).empty());
+    preferences->setKey(svCommand::Undo, svKey{ 'Z', wxMOD_CONTROL });
+    preferences->setKey(svCommand::ToggleFlat, svKey{ 'F' });
 
     const bool grid = m_frame->m_settings.showGrid;
     key('G');
     CHECK(m_frame->m_settings.showGrid == grid);
     key('H');
     CHECK(m_frame->m_settings.showGrid != grid);
+    key('F');
+    CHECK(m_frame->m_settings.flat);
+    m_frame->RememberFolder(wxFileName::GetTempDir() + wxFileName::GetPathSeparator() + "a.cir");
+    CHECK(!m_frame->m_settings.folder.empty());
     CHECK(svSettings::load(*wxConfigBase::Get()) == m_frame->m_settings);
+
+    // a new window starts in the same way
+    auto* other = new SpiceViewerFrame("test");
+    CHECK(other->m_settings.flat && other->GetMenuBar()->IsChecked(SpiceViewer_FirstCommand + int(svCommand::ToggleFlat)));
+    other->Destroy();
+    key('F');
+    preferences->Hide();
 }
 
 void WindowTest::testMissingSubcircuit()
@@ -432,6 +470,7 @@ int main(int argc, char** argv)
     {
         WindowTest(frame).run();
         frame->Close(true);
+        CHECK(wxConfigBase::Get()->HasGroup("Window"));     // its position and its size
         wxYield();
     }
     wxTheApp->OnExit();

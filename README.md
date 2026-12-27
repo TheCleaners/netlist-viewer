@@ -12,7 +12,7 @@ The graphical representations helps to understand the electrical/electronic circ
 * Move the devices with the left mouse button; click the right one while dragging to rotate them.
 * Scroll with the mouse wheel and zoom with SHIFT (or CTRL) and the wheel; move the schematic with SHIFT and the left mouse button, with the middle one or dragging an empty area. The buttons over the schematic zoom, show it all and open the preferences.
 * Undo and redo the changes to the positions of the devices (`Edit -> Undo`, `Edit -> Redo`).
-* Change the behavior of the mouse, the keys and the buttons (`View -> Preferences...`). The panels can be moved, stacked and detached.
+* Change the behavior of the mouse, the keys and the buttons (`View -> Preferences...`): to change a shortcut, double click it and press the new keys. The panels can be moved, stacked and detached. The window, the panels, the last folder and the choice to show everything in one sheet are remembered.
 * Save and load the schematic in the native NVS format.
 * Render a netlist to a PNG image from the command line:
 
@@ -32,7 +32,7 @@ LTspice schematics can also be opened, like the netlists: the devices keep their
 
 The symbols which are not available in LTspice, e.g. the ones of the subcircuits, are saved as `.asy` files next to the `.asc` one: keep them together.
 
-Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist.
+Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist. The operational amplifiers are drawn as triangles, if their pins have the usual names (e.g. `in+ in- vcc vee out`; the power supplies are optional).
 The devices without a specific symbol, e.g. switches and transmission lines, are drawn as boxes too. The couplings between inductors (`K`) are not drawn.
 
 The automatic placement and the PNG export are based on the work of [Zeyad Abbas](https://github.com/ZeyadAbbas/netlist-viewer).

@@ -76,7 +76,12 @@ struct svSettings
     bool panEmptyArea = true;       //!< Also dragging a point without devices moves the schematic.
     svButtonsMode buttons = svButtonsMode::Always;
     bool showGrid = true;
+
+    // these ones are not in the preferences: they are just what was used the last time
+    bool flat = false;              //!< Shows also the contents of the subcircuits.
     wxString layout;                //!< The position of the panels, as saved by wxAuiManager.
+    wxString folder;                //!< The folder of the last file.
+
     std::array<svKey, SV_COMMAND_COUNT> keys;
 
     svSettings();                   //!< Sets the default keys.
@@ -96,6 +101,35 @@ struct svSettings
     std::optional<svCommand> assignKey(svCommand command, const svKey& key);
 };
 
+//! Waits for the new key of a command and shows it while it's pressed. The keys which are not
+//! used by other commands are accepted immediately, the others must be confirmed.
+class svShortcutDialog : public wxDialog
+{
+public:
+    svShortcutDialog(wxWindow* parent, const svSettings& settings, svCommand command);
+
+    //! Returns the chosen key, which is not valid if the shortcut must be removed.
+    //! It's meaningful only if ShowModal() returned wxID_OK.
+    const svKey& getKey() const
+        { return m_key; }
+
+private:
+    void onKey(wxKeyEvent& event);
+    void onPaint();
+    void setMessage(const wxString& message);
+    void accept(const svKey& key);
+
+    const svSettings m_settings;
+    const svCommand m_command;
+    svKey m_key;                    //!< The key which was pressed.
+    int m_modifiers = 0;            //!< Those held now, before pressing a key.
+    bool m_accepted = false;
+
+    class wxPanel* m_preview;
+    class wxStaticText* m_message;
+    class wxButton* m_replace;
+};
+
 //! A window which applies each change immediately, so that it can be tried on the schematic.
 class svPreferencesDialog : public wxDialog
 {
@@ -110,15 +144,16 @@ public:
 private:
     void updateControls();
     void changed();
-    void onKey(svCommand command, wxKeyEvent& event);
+    void setKey(svCommand command, const svKey& key);
+    void editSelectedKey();
+    std::optional<svCommand> getSelectedCommand() const;
 
     svSettings m_settings;
     Handler m_onChange;
 
     class wxChoice *m_wheel, *m_pan, *m_buttons;
     class wxCheckBox *m_invert, *m_empty, *m_grid;
-    std::array<class wxTextCtrl*, SV_COMMAND_COUNT> m_keys;
-    class wxStaticText* m_message;
+    class wxDataViewListCtrl* m_keys;           //!< A row for each command, in the same order.
 };
 
 #endif      // _SETTINGS_H_
