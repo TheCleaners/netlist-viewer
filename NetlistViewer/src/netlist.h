@@ -185,6 +185,9 @@ class svCircuit
     //! Each device has two or more nodes connected with the elements of the m_nodes array.
     std::vector<svBaseDevice*> m_devices;
 
+    //! The statements of the netlist which do not describe devices, e.g. the models.
+    std::vector<std::string> m_directives;
+
     //! The wires computed by the last call to getRoutes() and the position of the
     //! devices at that time.
     mutable std::vector<svNetRoute> m_routes;
@@ -210,11 +213,15 @@ private:     // serialization functions
     friend class boost::serialization::access;
 
     template<class Archive>
-    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+    void serialize(Archive & ar, const unsigned int version)
     {
         ar & m_name;
         ar & m_nodes;
         ar & m_bb;
+
+        // NOTE: nothing can be read after the devices: they are deleted by Boost if it fails
+        if (version >= 1)
+            ar & m_directives;
 
         try {
             ar & m_devices;
@@ -268,6 +275,12 @@ public:     // node & device management functions
     //! Returns an array of positions of the device nodes connected with the
     //! the given one.
     std::vector<wxPoint> getDeviceNodesConnectedTo(const svNode& node) const;
+
+    //! Sets the statements which do not describe devices, e.g. models and analyses.
+    void setDirectives(const std::vector<std::string>& directives)
+        { m_directives = directives; }
+    const std::vector<std::string>& getDirectives() const
+        { return m_directives; }
 
 public:     // misc functions
 
@@ -330,6 +343,8 @@ public:     // parser functions
 };
 
 
+
+BOOST_CLASS_VERSION(svCircuit, 1)
 
 // ----------------------------------------------------------------------------
 // svParserSPICE

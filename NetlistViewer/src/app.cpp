@@ -35,6 +35,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "ltspice.h"
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -113,12 +114,12 @@ static void PrintCommandLineUsage(FILE* stream, const wxString& programName)
         wxT("Netlist Viewer\n")
         wxT("Usage:\n")
         wxT("  %s\n")
-        wxT("  %s --input <netlist> --output <image.png>\n")
+        wxT("  %s --input <netlist> --output <image.png|schematic.asc>\n")
         wxT("  %s --help\n")
         wxT("\n")
         wxT("Options:\n")
         wxT("  -i, --input <netlist>    SPICE/PSpice netlist to render.\n")
-        wxT("  -o, --output <image.png> PNG image to create.\n")
+        wxT("  -o, --output <file>      PNG image or LTspice schematic (.asc) to create.\n")
         wxT("  -h, --help               Show this help.\n"),
         programName.c_str(), programName.c_str(), programName.c_str());
 }
@@ -180,16 +181,17 @@ static bool ParseHeadlessCommandLine(int argc, wxChar** argv,
     }
 
     wxFileName outputFile(options->outputPath);
-    if (outputFile.GetExt().CmpNoCase(wxT("png")) != 0)
+    if (outputFile.GetExt().CmpNoCase(wxT("png")) != 0 && outputFile.GetExt().CmpNoCase(wxT("asc")) != 0)
     {
-        *error = wxT("The output path must use the .png extension.");
+        *error = wxT("The output path must use the .png or .asc extension.");
         return false;
     }
 
     return true;
 }
 
-static bool RenderNetlistToPng(const wxString& inputPath,
+//! Saves the given netlist as an image or as a LTspice schematic, according to the extension.
+static bool ConvertNetlist(const wxString& inputPath,
                                const wxString& outputPath,
                                wxString* error)
 {
@@ -229,6 +231,14 @@ static bool RenderNetlistToPng(const wxString& inputPath,
     }
 
     circuit.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+
+    if (wxFileName(outputPath).GetExt().CmpNoCase(wxT("asc")) == 0)
+    {
+        const auto result = saveAsLTspice(circuit, outputPath);
+        if (!result)
+            *error = result.error();
+        return result.has_value();
+    }
 
     const wxRect bounds = circuit.getBoundingBox();
 
@@ -334,6 +344,7 @@ enum
     SpiceViewer_OpenNVS,
     SpiceViewer_PasteNetlist,
     SpiceViewer_Export,
+    SpiceViewer_ExportLTspice,
     SpiceViewer_OpenNetlist = wxID_OPEN,
     SpiceViewer_Quit = wxID_EXIT,
 
@@ -465,6 +476,7 @@ public:
     void OnPasteNetlist(wxCommandEvent& event);
     void OnOpenNVS(wxCommandEvent& event);
     void OnExportNVS(wxCommandEvent& event);
+    void OnExportLTspice(wxCommandEvent& event);
     void OnQuit(wxCommandEvent& event);
 
     void OnHelp(wxCommandEvent& event);
@@ -533,7 +545,7 @@ bool SpiceViewerApp::OnInit()
 
         wxString error;
         const bool rendered =
-            RenderNetlistToPng(headlessOptions.inputPath, headlessOptions.outputPath, &error);
+            ConvertNetlist(headlessOptions.inputPath, headlessOptions.outputPath, &error);
 
         if (!rendered)
         {
@@ -613,6 +625,7 @@ wxBEGIN_EVENT_TABLE(SpiceViewerFrame, wxFrame)
     EVT_MENU(SpiceViewer_PasteNetlist, SpiceViewerFrame::OnPasteNetlist)
     EVT_MENU(SpiceViewer_OpenNVS,     SpiceViewerFrame::OnOpenNVS)
     EVT_MENU(SpiceViewer_Export,      SpiceViewerFrame::OnExportNVS)
+    EVT_MENU(SpiceViewer_ExportLTspice, SpiceViewerFrame::OnExportLTspice)
     EVT_MENU(SpiceViewer_Quit,        SpiceViewerFrame::OnQuit)
 
     EVT_MENU(SpiceViewer_Help,        SpiceViewerFrame::OnHelp)
@@ -636,6 +649,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     fileMenu->Append(SpiceViewer_OpenNVS, "Open NVS...", "Open a schematic in the native NetlistViewer format (NVS)");
     fileMenu->AppendSeparator();
     fileMenu->Append(SpiceViewer_Export, "Export to NVS...", "Export the schematic to a native NetlistViewer format (NVS)");
+    fileMenu->Append(SpiceViewer_ExportLTspice, "Export to &LTspice...", "Export the schematic to the LTspice format (ASC)");
     fileMenu->AppendSeparator();
     fileMenu->Append(SpiceViewer_Quit, "E&xit\tAlt-X", "Quit this program");
 
@@ -801,6 +815,25 @@ void SpiceViewerFrame::OnExportNVS(wxCommandEvent& WXUNUSED(event))
         wxLogError("Error while saving the NVS file '%s'", saveFileDialog.GetPath());
         return;
     }
+}
+
+void SpiceViewerFrame::OnExportLTspice(wxCommandEvent& WXUNUSED(event))
+{
+    const svCircuit& circuit = m_canvas->GetCircuit();
+    if (circuit.getDevices().empty())
+    {
+        wxLogError("There's no circuit to export");
+        return;
+    }
+
+    wxFileDialog 
+        saveFileDialog(this, "Export LTspice schematic", "", circuit.getName() + ".asc",
+                       "LTspice schematic (*.asc)|*.asc", wxFD_SAVE|wxFD_OVERWRITE_PROMPT);
+    if (saveFileDialog.ShowModal() == wxID_CANCEL)
+        return;     // the user changed idea...
+
+    if (const auto result = saveAsLTspice(circuit, saveFileDialog.GetPath()); !result)
+        wxLogError("Error while exporting the LTspice schematic: %s", result.error());
 }
 
 void SpiceViewerFrame::OnQuit(wxCommandEvent& WXUNUSED(event))

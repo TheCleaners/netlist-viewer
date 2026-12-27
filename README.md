@@ -18,6 +18,14 @@ The graphical representations helps to understand the electrical/electronic circ
 NetlistViewer --input circuit.cir --output circuit.png
 ```
 
+* Export the schematic to LTspice (`File -> Export to LTspice...`), with the original values, models and analyses. From the command line, use an output file with the `.asc` extension:
+
+```
+NetlistViewer --input circuit.cir --output circuit.asc
+```
+
+The symbols which are not available in LTspice, e.g. the ones of the subcircuits, are saved as `.asy` files next to the `.asc` one: keep them together.
+
 Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist.
 The devices without a specific symbol, e.g. switches and transmission lines, are drawn as boxes too. The couplings between inductors (`K`) are not drawn.
 

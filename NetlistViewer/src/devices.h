@@ -36,6 +36,9 @@ protected:
     //! The name of this device.
     std::string m_name;
 
+    //! The original text which follows the nodes in the netlist.
+    std::string m_parameters;
+
     //! The position of this device in the grid
     //! (see the drawing functions).
     //! NOTE: the contained coordinates can be negative.
@@ -93,11 +96,14 @@ private:     // serialization functions
     friend class boost::serialization::access;
 
     template<class Archive>
-    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+    void serialize(Archive & ar, const unsigned int version)
     {
         ar & m_nodes;
         ar & m_name;
         ar & m_position;
+
+        if (version >= 1)
+            ar & m_parameters;
 
         int rotation = m_rotation;
         ar & rotation;
@@ -189,6 +195,15 @@ public:     // SPICE parsing functions
     //!   convert this to a parseProperties(const wxArrayString& props);
     //!   which receives all the strings listed after the component's node connections
     virtual bool parseSPICEProperty(unsigned int j, const std::string& prop) = 0;
+
+    //! Sets the original text of all the properties.
+    void setParameters(const std::string& parameters)
+        { m_parameters = parameters; }
+
+    //! Returns the original text of all the properties; it's empty for the devices loaded
+    //! from the NVS files of old versions.
+    const std::string& getParameters() const
+        { return m_parameters; }
 
     //! Informs this device about the models defined in the netlist.
     //! This function is called after all properties have been parsed.
@@ -908,6 +923,10 @@ public:
 
     wxString getDescription() const override
         { return m_modelName; }
+
+    //! Returns true if the parameters begin with the bulk/substrate node.
+    bool hasExtraNode() const
+        { return !m_parameters.empty() && m_modelName != m_parameters.substr(0, m_parameters.find(' ')); }
 
     //! Returns true for N-channel (or NPN) transistors.
     bool isNChannel() const
@@ -1882,8 +1901,6 @@ class svBlock : public svBaseDevice
     //! Returns the width of the box, including the pins, with SVR_0.
     int getWidth() const;
 
-    wxString getPinName(size_t idx) const;
-
     //! Returns the body with the current rotation, relative to the zero-th node, in grid units.
     wxRect2DDouble getBodyRect() const;
 
@@ -1927,6 +1944,9 @@ public:
     bool isGeneric() const override { return m_id != 'X'; }
     svBaseDevice* clone() const override { return new svBlock(*this); }
 
+    //! Returns the (eventually shortened) name of the given pin.
+    wxString getPinName(size_t idx) const;
+
     //! Returns true if the given pin is on the right side with SVR_0.
     bool isRightPin(unsigned int nodeIdx) const;
 
@@ -1947,6 +1967,7 @@ public:
 
 // version 1: added svIndipendentSource::m_bHasValue and m_waveform
 BOOST_CLASS_VERSION(svIndipendentSource, 1)
+BOOST_CLASS_VERSION(svBaseDevice, 1)
 
 
 

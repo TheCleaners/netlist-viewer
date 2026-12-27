@@ -214,6 +214,10 @@ static svSubcircuitMap parseSubcircuits(const wxArrayString& lines)
     return ret;
 }
 
+//! Returns true if the given statement does not describe a device with some nodes.
+static bool isDirective(const wxString& line)
+    { return line.StartsWith(".") || line.Upper().StartsWith("K"); }
+
 //! Warns the user about the devices which are not completely supported.
 static void warnAboutGenericDevices(const svCircuitArray& circuits, const wxArrayString& lines)
 {
@@ -337,6 +341,7 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
 
     // find the .SUBCKT blocks and collect the statements of the top-level circuit
     std::vector<size_t> subcktStart, subcktEnd;
+    std::vector<std::string> directives, subcktLines;
     wxArrayString toplevel;
     bool foundEnd = false;
     for (size_t i=0; i<toparse.size() && !foundEnd; i++)
@@ -355,19 +360,27 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
 
             subcktStart.push_back(i);
             subcktEnd.push_back(end);
+            for (; i<=end; i++)
+                subcktLines.push_back(toparse[i].ToStdString());
             i = end;
         }
         else if (statement == ".END")
             foundEnd = true;
         else if (statement == ".TITLE")
             hasTitle = true;
-        else if (!statement.StartsWith("."))
+        else if (statement.StartsWith("."))
+            directives.push_back(toparse[i].ToStdString());
+        else
         {
             // the first line of a SPICE file is its title
             if (toplevel.empty() && !hasTitle && !looksLikeDevice(toparse[i]))
                 hasTitle = true;
             else
+            {
                 toplevel.push_back(toparse[i]);
+                if (isDirective(toparse[i]))
+                    directives.push_back(toparse[i].ToStdString());
+            }
         }
     }
 
@@ -384,6 +397,8 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         circuit.setModels(models);
         circuit.setSubcircuits(subcircuits);
         circuit.setName(name.ToStdString());
+        directives.insert(directives.end(), subcktLines.begin(), subcktLines.end());
+        circuit.setDirectives(directives);
         ret.push_back(circuit);
         warnAboutGenericDevices(ret, toplevel);
         return true;
@@ -396,6 +411,12 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
             return false;
         sub.setModels(models);
         sub.setSubcircuits(subcircuits);
+
+        std::vector<std::string> subDirectives(directives);
+        for (size_t j=subcktStart[i]+1; j<subcktEnd[i]; j++)
+            if (isDirective(toparse[j]))
+                subDirectives.push_back(toparse[j].ToStdString());
+        sub.setDirectives(subDirectives);
 
         const std::vector<std::string> args = parseSubcktStatement(toparse[subcktStart[i]]);
         if (!args.empty())
@@ -819,6 +840,7 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
         }
 
         wxASSERT(dev->getNodes().size() == dev->getNodesCount());
+        dev->setParameters(wxJoin(arr, ' ', '\0').ToStdString());
 
         for (size_t j=0; j<arr.size(); j++)
         {
@@ -1785,6 +1807,7 @@ void svCircuit::assign(const svCircuit& tocopy)
     m_name = tocopy.m_name;
     m_nodes = tocopy.m_nodes;
     m_bb = tocopy.m_bb;
+    m_directives = tocopy.m_directives;
     for (auto device : tocopy.m_devices)
         m_devices.push_back(device->clone());
 }
@@ -1796,6 +1819,7 @@ void svCircuit::release()
     m_devices.clear();
     m_name.clear();
     m_nodes.clear();
+    m_directives.clear();
     m_bb = wxRect(0, 0, 0, 0);
     m_routes.clear();
     m_routedPositions.clear();

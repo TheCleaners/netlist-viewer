@@ -4,17 +4,24 @@
 */
 
 #include <wx/wx.h>
+#include <wx/ffile.h>
+#include <wx/filename.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <numeric>
+#include <set>
+#include <string>
 #include <string_view>
 #include <sstream>
 #include <map>
+#include <vector>
 
 #include "netlist.h"
 #include "devices.h"
 #include "router.h"
+#include "ltspice.h"
 
 static int g_failures = 0;
 
@@ -382,10 +389,116 @@ static wxString checkLayout(const svCircuit& ckt)
     return "";
 }
 
+//! Reads the given LTspice schematic like LTspice does and compares its connections with those
+//! of the circuit. The positions of the pins of the standard symbols come from LTspice.
+static wxString checkLTspice(const svCircuit& ckt)
+{
+    using Pins = std::vector<wxPoint>;
+    std::map<std::string, Pins> symbols =
+    {
+        { "res",     { {16,16}, {16,96} } }, { "ind",     { {16,16}, {16,96} } },
+        { "cap",     { {16,0},  {16,64} } }, { "diode",   { {16,0},  {16,64} } },
+        { "voltage", { {0,16},  {0,96} } },  { "current", { {0,0},   {0,80} } },
+        { "bv",      { {0,16},  {0,96} } },  { "bi",      { {0,0},   {0,80} } },
+        { "npn",  { {64,0}, {0,48}, {64,96} } }, { "pnp",  { {64,0}, {0,48}, {64,96} } },
+        { "nmos", { {48,0}, {0,80}, {48,96} } }, { "pmos", { {48,0}, {0,80}, {48,96} } },
+        { "njf",  { {48,0}, {0,64}, {48,96} } }, { "pjf",  { {48,0}, {0,64}, {48,96} } }
+    };
+
+    const auto schematic = convertToLTspice(ckt, "test");
+    if (!schematic)
+        return schematic.error();
+    for (const auto& [name, contents] : schematic->symbols)
+        for (std::istringstream is(contents); is; )
+        {
+            std::string line;
+            wxPoint pin;
+            if (std::getline(is, line) && sscanf(line.c_str(), "PIN %d %d", &pin.x, &pin.y) == 2)
+                symbols[name].push_back(pin);
+        }
+
+    struct Instance { std::string name; Pins pins; };
+    std::vector<Instance> instances;
+    std::vector<svGridEdge> wires;
+    std::vector<std::pair<wxPoint, std::string>> flags;
+    for (std::istringstream is(schematic->asc); is; )
+    {
+        std::string line, type, name;
+        std::getline(is, line);
+        std::istringstream args(line);
+        args >> type;
+        wxPoint a, b;
+        if (type == "WIRE" && args >> a.x >> a.y >> b.x >> b.y)
+            wires.emplace_back(a, b);
+        else if (type == "FLAG" && args >> a.x >> a.y >> name)
+            flags.emplace_back(a, name);
+        else if (std::string rotation; type == "SYMBOL" && args >> name >> a.x >> a.y >> rotation)
+        {
+            if (!symbols.contains(name))
+                return "unknown symbol " + name;
+            Instance instance;
+            for (const wxPoint& p : symbols[name])
+                instance.pins.push_back(a + (rotation == "R0"  ? p : rotation == "R90" ? wxPoint(-p.y, p.x) :
+                                             rotation == "R180" ? wxPoint(-p.x, -p.y) : wxPoint(p.y, -p.x)));
+            instances.push_back(instance);
+        }
+        else if (type == "SYMATTR" && args >> name && name == "InstName")
+            args >> instances.back().name;
+        if (type == "WIRE" || type == "FLAG" || type == "SYMBOL")
+            if (a.x % 16 != 0 || a.y % 16 != 0)
+                return "outside the grid: " + line;
+    }
+
+    // two wires are connected if one of them ends over the other
+    const auto touches = [](const wxPoint& pt, const svGridEdge& wire) {
+        return pt.x >= std::min(wire.first.x, wire.second.x) && pt.x <= std::max(wire.first.x, wire.second.x) &&
+               pt.y >= std::min(wire.first.y, wire.second.y) && pt.y <= std::max(wire.first.y, wire.second.y);
+    };
+    std::vector<size_t> group(wires.size());
+    std::iota(group.begin(), group.end(), 0u);
+    for (size_t i=0; i<wires.size(); i++)
+        for (size_t j=0; j<wires.size(); j++)
+            if (group[i] != group[j] && (touches(wires[i].first, wires[j]) || touches(wires[i].second, wires[j])))
+                std::ranges::replace(group, size_t(group[j]), size_t(group[i]));
+
+    // the names of the nets connected to the given point
+    const auto getNames = [&](const wxPoint& pt) {
+        std::set<std::string> names;
+        for (const auto& [pos, name] : flags)
+            if (pos == pt)
+                names.insert(name);
+        for (size_t i=0; i<wires.size(); i++)
+            if (touches(pt, wires[i]))
+                for (const auto& [pos, name] : flags)
+                    for (size_t j=0; j<wires.size(); j++)
+                        if (group[j] == group[i] && touches(pos, wires[j]))
+                            names.insert(name);
+        return names;
+    };
+
+    size_t count = 0;
+    for (const auto* device : ckt.getDevices())
+    {
+        if (device->getSPICEid() == 0)
+            continue;
+        if (count == instances.size() || instances[count].name != device->getReference())
+            return "missing device " + device->getReference();
+        const Instance& instance = instances[count++];
+        if (instance.pins.size() != device->getNodesCount())
+            return "wrong pins for " + device->getReference();
+        for (unsigned int i=0; i<device->getNodesCount(); i++)
+            if (getNames(instance.pins[i]) != std::set<std::string>{ device->getNode(i) })
+                return wxString::Format("pin %u of %s is not connected (only) to %s", i, instance.name, device->getNode(i));
+    }
+    return count == instances.size() ? wxString() : wxString("too many devices");
+}
+
 static void testLayout(const wxString& name, svCircuit& ckt)
 {
     ckt.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
-    const wxString error = checkLayout(ckt);
+    wxString error = checkLayout(ckt);
+    if (error.empty())
+        error = checkLTspice(ckt);
     if (!error.empty())
     {
         g_failures++;
@@ -440,6 +553,15 @@ static void testDragging(const wxString& name, svCircuit& ckt)
         ckt.setFastRouting(false);
         const svCircuit copy(ckt);
         CHECK(std::ranges::equal(ckt.getRoutes(), copy.getRoutes(), {}, &svNetRoute::edges, &svNetRoute::edges));
+
+        // the devices are now rotated
+        if (checkLayout(ckt).empty())
+            if (const wxString error = checkLTspice(ckt); !error.empty())
+            {
+                g_failures++;
+                printf("FAILED: LTspice export of %s with device %d moved: %s\n", (const char*)name.utf8_str(),
+                       (int)i, (const char*)error.utf8_str());
+            }
 
         // put it back, otherwise the circuit gets more and more tangled
         devices[i]->setGridPosition(original);
@@ -502,6 +624,75 @@ static bool loadNVS(const std::string& contents, svCircuit& ckt)
     }
 }
 
+static void testLTspice()
+{
+    wxLogNull noLog;
+    svCircuit ckt;
+    const auto convert = [&](const char* body) {
+        svCircuitArray arr;
+        CHECK(svParserSPICE().parse(arr, body) && arr.size() == 1);
+        arr.at(0).placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+        ckt = arr[0];
+        CHECK(checkLTspice(ckt).empty());
+        const auto ret = convertToLTspice(ckt, "a b");
+        CHECK(ret.has_value());
+        return ret.value_or(svLTspiceSchematic());
+    };
+
+    // the original values must be kept, including what's not shown by this program
+    auto s = convert("title\nR1 a 0 4k7 tc=1m\nV1 a 0 PWL(0 0 1u 1 2u 0 3u 1 4u 0) AC 1\nD1 a 0 DX 2\n"
+                     ".model DX D(Is=1p)\n.tran 1m\n.lib C:\\new\\x.lib\n.end");
+    CHECK(s.symbols.empty() && s.incomplete.empty());
+    CHECK(s.asc.contains("SYMBOL res ") && s.asc.contains("SYMATTR Value 4k7 tc=1m\n"));
+    CHECK(s.asc.contains("SYMATTR Value PWL(0 0 1u 1 2u 0 3u 1 4u 0) AC 1\n"));
+    CHECK(s.asc.contains("SYMATTR Value DX\nSYMATTR Value2 2\n"));
+    CHECK(s.asc.contains(" Left 2 !.model DX D(Is=1p)\\n.tran 1m\\n.lib C:/new/x.lib\n"));
+
+    // the bulk is part of the symbol only when it's connected to the source
+    CHECK(convert("M1 d g s s NM W=1u").asc.contains("SYMATTR Value NM\nSYMATTR Value2 W=1u\n"));
+    CHECK(convert("M1 d g s VDM").asc.contains("SYMBOL nmos "));
+    s = convert("M1 d g s 0 PMOS1 W=1u");
+    CHECK(s.symbols.size() == 1 && s.symbols.contains("a_b_MP"));
+    CHECK(s.asc.contains("SYMATTR Value 0 PMOS1 W=1u\n"));
+    CHECK(convert("Q1 c b e 0 QX").asc.contains("SYMBOL npn "));
+    CHECK(convert("Q1 c b e sub QX").symbols.contains("a_b_QN"));
+
+    // the controlling nodes are part of the value
+    s = convert("E1 a 0 b c 10\nE2 b c a 0 {k}\nR1 b c 1\nK1 L1 L2 0.9\nL1 a 0 1\nL2 b c 1");
+    CHECK(s.symbols.size() == 1 && s.symbols.at("a_b_E").contains("SYMATTR Prefix E\n"));
+    CHECK(s.asc.contains("SYMATTR Value b c 10\n") && s.asc.contains("SYMATTR Value a 0 {k}\n"));
+    CHECK(s.asc.contains("!K1 L1 L2 0.9\n"));
+
+    // the same symbol is shared by the subcircuits with the same pins
+    s = convert("X1 a b amp g=2\nX2 b a AMP\nX3 a b 0 amp\n.subckt amp in out\nR1 in out 1k\n.ends\n.end");
+    CHECK(s.symbols.size() == 2 && s.asc.contains("SYMATTR Value amp g=2\n"));
+    CHECK(s.asc.contains("!.subckt amp in out\\nR1 in out 1k\\n.ends\n"));
+
+    // a title can begin with a K
+    CHECK(!convert("Kelvin bridge\nR1 a 0 1\n.end").asc.contains("Kelvin"));
+
+    // different nets must never be connected together
+    CHECK(parse("R1 a b 1\nR2 c d 1", ckt));
+    ckt.getDevices()[1]->setGridPosition(ckt.getDevices()[0]->getGridPosition());
+    CHECK(!convertToLTspice(ckt, "a").has_value());
+
+    // saving must not overwrite the symbols of the user
+    const wxString folder = wxFileName::CreateTempFileName("nv");
+    CHECK(wxRemoveFile(folder) && wxFileName::Mkdir(folder));
+    const wxFileName asc(folder, "out.asc"), asy(folder, "out_foo.asy");
+    CHECK(parse("X1 a b foo", ckt));
+    ckt.placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    CHECK(saveAsLTspice(ckt, asc.GetFullPath()).has_value());
+    CHECK(saveAsLTspice(ckt, asc.GetFullPath()).has_value());
+    CHECK(asc.FileExists() && asy.FileExists());
+    wxFFile(asy.GetFullPath(), "wb").Write("mine");
+    CHECK(!saveAsLTspice(ckt, asc.GetFullPath()).has_value());
+    CHECK(asy.GetSize() == 4);
+    wxRemoveFile(asc.GetFullPath());
+    wxRemoveFile(asy.GetFullPath());
+    wxFileName::Rmdir(folder);
+}
+
 static void testNVS()
 {
     svCircuit ckt;
@@ -522,6 +713,7 @@ static void testNVS()
     CHECK(loaded.getDevices().at(0)->getDescription() == "1k");
 
     CHECK(loaded.getDevices().at(1)->getDescription() == "5V AC 1");
+    CHECK(loaded.getDevices().at(1)->getParameters() == "5 AC 1");
 
     // corrupted files can be refused or not but must not crash
     for (size_t i=0; i<good.size(); i++)
@@ -597,6 +789,7 @@ int main(int argc, char** argv)
     testTopLevel();
     testRandomLayouts();
     testNVS();
+    testLTspice();
     testFiles(argv[1]);
     svDeviceFactory::unregisterAllDevices();
 
