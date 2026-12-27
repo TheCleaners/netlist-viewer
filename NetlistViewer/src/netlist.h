@@ -48,6 +48,9 @@ using svCircuitArray = std::vector<svCircuit>;
 //! Maps the (uppercase) name of each SPICE model to its (uppercase) type, e.g. "PNP".
 using svModelMap = std::map<std::string, std::string>;
 
+//! Maps the (uppercase) name of each subcircuit to the names of its external nodes.
+using svSubcircuitMap = std::map<std::string, std::vector<std::string>>;
+
 enum svRotation
 {
     SVR_0 = 0,      //!< no rotation.
@@ -321,6 +324,9 @@ public:     // parser functions
 
     //! Informs all devices about the models defined in the netlist.
     void setModels(const svModelMap& models);
+
+    //! Informs all devices about the subcircuits defined in the netlist.
+    void setSubcircuits(const svSubcircuitMap& subcircuits);
 };
 
 

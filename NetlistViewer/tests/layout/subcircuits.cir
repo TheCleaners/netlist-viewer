@@ -1,0 +1,24 @@
+Active filter with an op-amp macromodel
+.SUBCKT OPAMP inp inn vcc vee out
+Rin inp inn 1Meg
+E1 out 0 inp inn 100k
+.ENDS
+V1 vin 0 SIN(0 1 1k)
+VP vcc 0 15
+VN vee 0 -15
+R1 vin a 10k
+R2 a b 10k
+C1 b 0 10n
+C2 a out 22n
+XU1 b out vcc vee out OPAMP
+XU2 out n1 vcc vee out2 UNKNOWN_OPAMP gain=10
+R3 out2 n1 10k
+R4 n1 0 1k
+S1 out2 load ctrl 0 SWMOD
+V2 ctrl 0 PULSE(0 5 0 1n 1n 1m 2m)
+RL load 0 1k
+F1 0 sense V1 2
+Rs sense 0 50
+B1 mix 0 V=V(out)*V(ctrl)
+Rm mix 0 1k
+.END

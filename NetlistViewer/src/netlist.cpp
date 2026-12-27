@@ -25,10 +25,12 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <memory>
+#include <ranges>
+#include <utility>
 
 #include <boost/graph/kamada_kawai_spring_layout.hpp>
 #include <boost/graph/circle_layout.hpp>
-#include <utility>
 
 #include "netlist.h"
 #include "devices.h"
@@ -186,6 +188,50 @@ static svModelMap parseModels(const wxArrayString& lines)
     return ret;
 }
 
+//! Splits a .SUBCKT statement; returns the name of the subcircuit followed by its nodes.
+static std::vector<std::string> parseSubcktStatement(const wxString& line)
+{
+    std::vector<std::string> ret;
+    const wxArrayString args = wxStringTokenize(line, " ", wxTOKEN_STRTOK);
+    for (size_t i=1; i<args.size(); i++)
+    {
+        // the nodes may be followed by the parameters of the subcircuit
+        if (args[i].Upper() == "PARAMS:" || args[i].Contains("="))
+            break;
+        ret.push_back(args[i].ToStdString());
+    }
+    return ret;
+}
+
+//! Collects the external nodes of all the subcircuits defined by .SUBCKT statements.
+static svSubcircuitMap parseSubcircuits(const wxArrayString& lines)
+{
+    svSubcircuitMap ret;
+    for (const auto& line : lines)
+        if (line.BeforeFirst(' ').Upper() == ".SUBCKT")
+            if (const auto args = parseSubcktStatement(line); !args.empty())
+                ret[wxString(args[0]).Upper().ToStdString()] = { args.begin()+1, args.end() };
+    return ret;
+}
+
+//! Warns the user about the devices which are not completely supported.
+static void warnAboutGenericDevices(const svCircuitArray& circuits, const wxArrayString& lines)
+{
+    wxString boxes, couplings;
+    for (const auto& circuit : circuits)
+        for (const auto* device : circuit.getDevices())
+            if (device->isGeneric())
+                boxes += (boxes.empty() ? "" : ", ") + device->getReference();
+    for (const auto& line : lines)
+        if (line.Upper().StartsWith("K"))
+            couplings += (couplings.empty() ? "" : ", ") + line.BeforeFirst(' ');
+
+    if (!boxes.empty())
+        wxLogWarning("There's no specific symbol for these devices, which are drawn as boxes: %s", boxes);
+    if (!couplings.empty())
+        wxLogWarning("The couplings between inductors are not drawn: %s", couplings);
+}
+
 static bool containsDigit(const wxString& value)
 {
     for (size_t i=0; i<value.size(); i++)
@@ -208,9 +254,17 @@ static bool looksLikeDevice(const wxString& line)
     if (containsDigit(suffix) || (suffix.size() > 1 && suffix == suffix.Upper()))
         return true;
 
-    svBaseDevice* dev = svDeviceFactory::getDeviceMatchingIdentifier(arr[0].Upper()[0]);
-    const bool enoughNodes = dev && arr.size() > dev->getNodesCount();
-    delete dev;
+    const std::unique_ptr<svBaseDevice> dev(svDeviceFactory::getDeviceMatchingIdentifier(arr[0].Upper()[0]));
+    if (!dev || dev->isGeneric())
+        return false;
+
+    // these ones are controlled by a voltage source; it can also be e.g. "Half wave rectifier 1"
+    if ((dev->getSPICEid() == 'F' || dev->getSPICEid() == 'H') &&
+        (arr.size() < 5 || !(arr[3].Upper().StartsWith("V") || arr[3].Upper().StartsWith("POLY"))))
+        return false;
+
+    const wxArrayString args(arr.size()-1, &arr[1]);
+    const bool enoughNodes = dev->parseNodesCount(args) > 0;
 
     for (size_t i=1; i<arr.size() && enoughNodes; i++)
         if (containsDigit(arr[i]))
@@ -279,6 +333,7 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
     // this should be fixed adding a toparse => lines index map table
 
     const svModelMap models = parseModels(toparse);
+    const svSubcircuitMap subcircuits = parseSubcircuits(toparse);
 
     // find the .SUBCKT blocks and collect the statements of the top-level circuit
     std::vector<size_t> subcktStart, subcktEnd;
@@ -316,14 +371,21 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         }
     }
 
-    if (!toplevel.empty() && (subcktStart.empty() || foundEnd))
+    // a file with some .SUBCKT blocks can be just a library, whose other lines are not relevant
+    // NOTE: with Visual C++ the std::ranges algorithms don't link with a wxArrayString of a wxWidgets DLL
+    const bool usesSubcircuits = std::any_of(toplevel.begin(), toplevel.end(), [](const wxString& line) {
+        return line.Upper().StartsWith("X");
+    });
+    if (!toplevel.empty() && (subcktStart.empty() || foundEnd || usesSubcircuits))
     {
         svCircuit circuit;
         if (!circuit.parseSPICESubCkt(toplevel, 0, toplevel.size()))
             return false;
         circuit.setModels(models);
+        circuit.setSubcircuits(subcircuits);
         circuit.setName(name.ToStdString());
         ret.push_back(circuit);
+        warnAboutGenericDevices(ret, toplevel);
         return true;
     }
 
@@ -333,24 +395,18 @@ bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist, const wx
         if (!sub.parseSPICESubCkt(toparse, subcktStart[i]+1, subcktEnd[i]))
             return false;
         sub.setModels(models);
+        sub.setSubcircuits(subcircuits);
 
-        // parse arguments of this SUBCKT statement 
-        const wxArrayString args = wxStringTokenize(toparse[subcktStart[i]], " ", wxTOKEN_STRTOK);
-        if (args.size() > 1)
-            sub.setName(args[1].ToStdString());
-        for (size_t j=2; j<args.size(); j++)
-        {
-            // the nodes may be followed by the parameters of the subcircuit
-            if (args[j].Upper() == "PARAMS:" || args[j].Contains("="))
-                break;
-
-            // convert to lowercase because SPICE is case insensitive
-            sub.addExternalNode(args[j].Lower().ToStdString());
-        }
+        const std::vector<std::string> args = parseSubcktStatement(toparse[subcktStart[i]]);
+        if (!args.empty())
+            sub.setName(args[0]);
+        for (const auto& node : args | std::views::drop(1))
+            sub.addExternalNode(wxString(node).Lower().ToStdString());  // SPICE is case insensitive
 
         ret.push_back(sub);
     }
 
+    warnAboutGenericDevices(ret, toparse);
     return true;
 }
 
@@ -442,7 +498,8 @@ static svPlacementRect getPlacementRect(const svBaseDevice* dev)
         else if (isPowerNode(dev->getNode((unsigned int)nodeIdx)))
         {
             // Supply terminals receive an outward global-rail marker and text.
-            includePlacementPoint(&rect, node + direction);
+            // The text is above/below the vertical ones and at the side of the others.
+            includePlacementPoint(&rect, node + direction*(direction.y == 0 ? 2 : 1));
         }
     }
 
@@ -658,8 +715,7 @@ static bool getOccupiedPlacementBounds(const svBaseDeviceArray& devices,
 
 static void choosePreferredRotation(svBaseDevice* dev)
 {
-    const char kind = dev->getSPICEid();
-    if (kind == 'Q' || kind == 'M' || kind == 'J')
+    if (!dev->getBodyPoints().empty())
     {
         dev->setRotation(SVR_0);
         return;
@@ -727,6 +783,10 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
         if (comp_name.StartsWith("."))
             continue;
 
+        // the couplings between inductors don't have any node; see warnAboutGenericDevices()
+        if (comp_name.Upper().StartsWith("K"))
+            continue;
+
         // first letter of the component identifies it:
         svBaseDevice* dev = svDeviceFactory::getDeviceMatchingIdentifier(comp_name.Upper()[0]);
         if (!dev)
@@ -738,14 +798,15 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
         addDevice(dev);     // takes the ownership of the pointer
         dev->setName(comp_name.substr(1).ToStdString());
 
-        if (arr.size() < dev->getNodesCount())
+        const unsigned int nodesCount = dev->parseNodesCount(arr);
+        if (nodesCount == 0)
         {
             wxLogError("At line %zu: device '%s' is missing one (or more) of the required nodes", 
                        i, dev->getHumanReadableDesc().c_str());
             return false;
         }
 
-        for (size_t j=0; j<dev->getNodesCount(); j++)
+        for (size_t j=0; j<nodesCount; j++)
         {
             // convert to lowercase because SPICE is case insensitive
             std::string nodeName = arr[0].Lower().ToStdString();
@@ -777,6 +838,12 @@ void svCircuit::setModels(const svModelMap& models)
 {
     for (auto& device : m_devices)
         device->setModels(models);
+}
+
+void svCircuit::setSubcircuits(const svSubcircuitMap& subcircuits)
+{
+    for (auto& device : m_devices)
+        device->setSubcircuits(subcircuits);
 }
 
 void svCircuit::checkLoadedDevices()
@@ -879,18 +946,32 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
             std::map<svNode, wxPoint> netAnchors;
             std::map<svNode, unsigned int> signalBranches;
 
-            // Use transistors as the visual spine of the schematic. Their
+            // Use transistors (and blocks) as the visual spine of the schematic. Their
             // natural orientation already follows the usual collector/drain
             // up, base/gate left, emitter/source down convention.
             unsigned int transistorCount = 0;
+            int spineX = 10;
             for (size_t i=0; i<m_devices.size(); i++)
             {
-                const char kind = m_devices[i]->getSPICEid();
-                if (kind != 'Q' && kind != 'M' && kind != 'J')
+                if (m_devices[i]->getBodyPoints().empty())
                     continue;
 
-                m_devices[i]->setGridPosition(
-                    wxPoint(10 + (int)transistorCount * 5, 4));
+                // the transistors have a pitch of 5 units; leave the same space around the blocks
+                if (m_devices[i]->getNodesCount() != 3 || m_devices[i]->getBodyPoints().size() > 1)
+                {
+                    const wxRect2DDouble text = m_devices[i]->getTextRect();
+                    const int textMargin = std::max(0, (int)std::ceil((text.m_width -
+                        m_devices[i]->getRightmostGridNodePosition() + m_devices[i]->getLeftmostGridNodePosition())/2));
+                    m_devices[i]->setGridPosition(
+                        wxPoint(spineX + textMargin - m_devices[i]->getLeftmostGridNodePosition(), 4));
+                    spineX += 5 + 2*textMargin + m_devices[i]->getRightmostGridNodePosition() -
+                              m_devices[i]->getLeftmostGridNodePosition();
+                }
+                else
+                {
+                    m_devices[i]->setGridPosition(wxPoint(spineX, 4));
+                    spineX += 5;
+                }
                 placed[i] = true;
                 transistorCount++;
 
@@ -1322,7 +1403,10 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
             // Unusual unsupported topology falls back to a compact row below
             // the main schematic instead of overlapping the primary drawing.
             int fallbackX = 3;
-            const int fallbackY = 12 + (int)transistorCount * 2;
+            int fallbackY = 12 + (int)transistorCount * 2;
+            svPlacementRect occupied;
+            if (getOccupiedPlacementBounds(m_devices, placed, &occupied))
+                fallbackY = std::max(fallbackY, occupied.bottom + 3);
             for (size_t i=0; i<m_devices.size(); i++)
             {
                 if (placed[i])

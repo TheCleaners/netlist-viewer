@@ -151,6 +151,85 @@ static void testDevices()
     CHECK(!svParserSPICE().parse(arr, ".SUBCKT x a b\nR1 a b 1k"));
 }
 
+//! Returns the names of the external pins drawn on the right side of the first device, which must be a block.
+static unsigned int countRightPins(const svCircuit& ckt)
+{
+    const auto* block = dynamic_cast<const svBlock*>(ckt.getDevices().at(0));
+    CHECK(block != nullptr);
+    unsigned int ret = 0;
+    for (unsigned int i=0; block && i<block->getNodesCount(); i++)
+        ret += block->isRightPin(i);
+    return ret;
+}
+
+static void testBlocks()
+{
+    CHECK(desc("F1 a 0 V1 10") == "10*I(V1)");
+    CHECK(desc("H1 a 0 V1 {gain}") == "I(V1)");
+    CHECK(desc("H1 a 0 POLY(1) V1 0 1") == "POLY(1)");
+    CHECK(desc("B1 a 0 V = V(b)*2") == "V=V(b)*2");
+    CHECK(desc("B1 a 0 I=V(b) + 1") == "I=V(b) + 1");
+
+    wxLogNull noLog;
+    svCircuit ckt;
+    svCircuitArray arr;
+
+    // the nodes are before the name of the subcircuit, whatever the syntax of the parameters
+    for (const char* line : { "X1 a b 0 foo", "X1 a b 0 foo g=1 h = 2", "X1 a b 0 foo PARAMS: g=1", "x1 A B 0 foo params: g = {k}" })
+    {
+        CHECK(parse(line, ckt));
+        CHECK(ckt.getDevices().at(0)->getNodesCount() == 3);
+        CHECK(ckt.getDevices().at(0)->getDescription() == "foo");
+        CHECK(ckt.getDevices().at(0)->getNode(1) == "b");
+    }
+    CHECK(!parse("X1 foo", ckt));
+    CHECK(!parse("X1 g=1", ckt));
+
+    // devices with a fixed number of nodes
+    CHECK(parse("S1 a b c 0 SMOD ON", ckt));
+    CHECK(ckt.getDevices().at(0)->getNodesCount() == 4 && ckt.getDevices().at(0)->getDescription() == "SMOD ON");
+    CHECK(parse("W1 a b V1 WMOD", ckt));
+    CHECK(ckt.getDevices().at(0)->getNodesCount() == 2 && ckt.getDevices().at(0)->getDescription() == "V1 WMOD");
+    CHECK(!parse("T1 a b c", ckt));
+
+    // couplings don't have nodes
+    CHECK(parse("L1 a 0 1u\nL2 b 0 1u\nK1 L1 L2 0.99", ckt));
+    CHECK(ckt.getDevices().size() == 4);        // including the external pins
+
+    // the names of the pins decide their side: here only "out" is on the right...
+    CHECK(svParserSPICE().parse(arr, "X1 a b c d amp\n.subckt AMP out in1 in2 in3\nR1 out in1 1k\n.ends"));
+    CHECK(arr.size() == 1 && countRightPins(arr[0]) == 1);
+    // ...while these ones are unknown
+    arr.clear();
+    CHECK(svParserSPICE().parse(arr, "X1 a b c d amp2"));
+    CHECK(arr.size() == 1 && countRightPins(arr[0]) == 2);
+
+    // the zero-th node is the origin and the pins are never over the body, for all rotations
+    svBaseDevice* dev = arr.at(0).getDevices().at(0);
+    for (int i=0; i<4; i++, dev->rotateClockwise())
+    {
+        CHECK(dev->getRelativeGridNodePosition(0u) == wxPoint(0,0));
+        const auto body = dev->getBodyPoints();
+        CHECK(!body.empty());
+        for (unsigned int j=0; j<dev->getNodesCount(); j++)
+        {
+            const wxPoint pin = dev->getRelativeGridNodePosition(j);
+            CHECK(!std::ranges::contains(body, pin));
+            CHECK(std::ranges::contains(body, pin - dev->getRelativeGridNodeDirection(j)));
+        }
+    }
+
+    // titles which could be confused with a device
+    for (const char* title : { "Simple BJT amplifier with 2N2222 stage", "Half wave rectifier 1", "Full adder 4 bit version" })
+    {
+        arr.clear();
+        CHECK(svParserSPICE().parse(arr, wxString(title) + "\nR1 a b 1k"));
+        CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1);
+    }
+
+    CHECK(!parse("?1 a b foo", ckt));
+}
+
 static void testPlacement()
 {
     svCircuit ckt;
@@ -186,10 +265,11 @@ static void testTopLevel()
     CHECK(parser.parse(arr, "* title\nRload a 0 1k\n.subckt x a b\nR1 a b 1k\nR2 a b 1k\n.ends\n.end"));
     CHECK(arr.size() == 1 && arr[0].getDevices().size() == 1);
 
-    // unsupported devices must not be ignored
+    // the first line can be a device without a specific symbol
     wxLogNull noLog;
     arr.clear();
-    CHECK(!parser.parse(arr, "X1 a b foo\nR1 a b 1k"));
+    CHECK(parser.parse(arr, "X1 a b foo\nR1 a b 1k"));
+    CHECK(arr.size() == 1 && arr[0].getDevices().size() == 2);
 }
 
 // ----------------------------------------------------------------------------
@@ -238,6 +318,11 @@ static wxString checkLayout(const svCircuit& ckt)
                 expected++;
         }
 
+    std::set<wxPoint, svGridPointLess> covered;
+    for (const auto* device : devices)
+        for (const wxPoint& pt : device->getBodyPoints())
+            covered.insert(device->getGridPosition() + pt);
+
     std::map<svGridEdge, size_t, svGridEdgeLess> owner;
     std::map<wxPoint, std::set<size_t>, svGridPointLess> touching;
     for (size_t n=0; n<nets.size(); n++)
@@ -258,6 +343,8 @@ static wxString checkLayout(const svCircuit& ckt)
                 return wxString::Format("nets %s and %s are overlapped", nets[n].node, nets[owner[*e]].node);
             if (bodies.contains(*e))
                 return wxString::Format("net %s is over a ground or power marker", nets[n].node);
+            if (covered.contains(e->first) || covered.contains(e->second))
+                return wxString::Format("net %s is over a device", nets[n].node);
             owner[*e] = n;
 
             const wxPoint ends[2] = { e->first, e->second };
@@ -371,7 +458,8 @@ static void testRandomLayouts()
     };
 
     static constexpr std::array names = { "0", "0", "vcc", "vin", "vout" };
-    static constexpr std::string_view types = "RRRCCLDVIEQQMJ";
+    static constexpr std::string_view types = "RRRCCLDVIEQQMJFBXXTS";
+    wxLogNull noLog;        // some devices give a warning
     for (int i=0; i<150; i++)
     {
         const size_t devices = 1 + random(25), nodes = 2 + random(devices + 1);
@@ -380,19 +468,21 @@ static void testRandomLayouts()
         {
             const char type = types[random(types.size())];
             body += type + std::to_string(j);
-            for (int k=0; k<(std::string_view("QMJ").contains(type) ? 3 : 2); k++)
+            const size_t pins = type == 'X' ? 1 + random(9) : type == 'T' || type == 'S' ? 4 :
+                                std::string_view("QMJ").contains(type) ? 3 : 2;
+            for (size_t k=0; k<pins; k++)
             {
                 const size_t node = random(nodes + names.size());
                 body += node < names.size() ? std::string(" ") + names[node] : " n" + std::to_string(node);
             }
-            body += "\n";
+            body += type == 'X' ? " sub\n" : "\n";
         }
 
         svCircuit ckt;
         CHECK(parse(body, ckt));
         const wxString name = wxString::Format("random circuit %d", i);
         testLayout(name, ckt);
-        if (i%10 == 0)
+        if (i%30 == 0)
             testDragging(name, ckt);
     }
 }
@@ -415,7 +505,7 @@ static bool loadNVS(const std::string& contents, svCircuit& ckt)
 static void testNVS()
 {
     svCircuit ckt;
-    CHECK(parse("R1 a b 1k\nV1 a 0 5 AC 1\nE1 a 0 VALUE={1}\nJ1 a b 0 NJF", ckt));
+    CHECK(parse("R1 a b 1k\nV1 a 0 5 AC 1\nE1 a 0 VALUE={1}\nJ1 a b 0 NJF\nX1 a b 0 sub\nF1 a b V1 2\nB1 a 0 I=1", ckt));
 
     std::ostringstream os;
     {
@@ -458,14 +548,15 @@ static void testFiles(const wxString& root)
     {
         TestFile{ "tests/test_misc1.cir", 7, 0 },
         TestFile{ "tests/test_passives.cir", 4, 0 },
-        TestFile{ "tests/test_sources.cir", 4, 0 },
+        TestFile{ "tests/test_sources.cir", 6, 0 },
         TestFile{ "tests/test_transistors.cir", 5, 0 },
-        TestFile{ "examples/AD8099.ckt", 44, 3 },
-        TestFile{ "examples/THS4031.ckt", 49, 4 },
+        TestFile{ "examples/AD8099.ckt", 44, 2 },
+        TestFile{ "examples/THS4031.ckt", 49, 3 },
         TestFile{ "tests/layout/bridge-rectifier.cir", 0, 0 },
         TestFile{ "tests/layout/common-emitter.cir", 0, 0 },
         TestFile{ "tests/layout/differential-pair.cir", 0, 0 },
-        TestFile{ "tests/layout/vcvs-feedback.cir", 0, 1 }
+        TestFile{ "tests/layout/vcvs-feedback.cir", 0, 0 },
+        TestFile{ "tests/layout/subcircuits.cir", 18, 0 }
     };
     for (const auto& [file, devices, maxCrossedLabels] : files)
     {
@@ -501,6 +592,7 @@ int main(int argc, char** argv)
     svDeviceFactory::registerAllDevices();
     testValues();
     testDevices();
+    testBlocks();
     testPlacement();
     testTopLevel();
     testRandomLayouts();

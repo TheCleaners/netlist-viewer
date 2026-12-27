@@ -18,7 +18,8 @@ The graphical representations helps to understand the electrical/electronic circ
 NetlistViewer --input circuit.cir --output circuit.png
 ```
 
-Subcircuit instances (`X`), current-controlled sources (`F`, `H`) and some other devices are not supported yet.
+Subcircuit instances (`X`) are drawn as boxes, with the names of the pins when the `.SUBCKT` definition is in the same netlist.
+The devices without a specific symbol, e.g. switches and transmission lines, are drawn as boxes too. The couplings between inductors (`K`) are not drawn.
 
 The automatic placement and the PNG export are based on the work of [Zeyad Abbas](https://github.com/ZeyadAbbas/netlist-viewer).
 

@@ -15,6 +15,9 @@
 // ----------------------------------------------------------------------------
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <string_view>
 
 #include "netlist.h"
 
@@ -40,6 +43,10 @@ protected:
 
     //! The rotation of this device respect its standard orientation.
     svRotation m_rotation;
+
+    //! Truncates texts too long for a schematic, e.g. the definition of a PWL source.
+    static wxString shortenText(const wxString& text)
+        { return text.size() > 24 ? text.Left(22) + "..." : text; }
 
     //! Utility used by draw() functions of derived classes to setup the transformation
     //! matrix on the graphic context to use for painting.
@@ -165,6 +172,11 @@ public:     // node management functions
     //! (which corresponds to the number of "pins" of this device).
     virtual unsigned int getNodesCount() const = 0;
 
+    //! Returns the number of nodes that this device takes from the given arguments, which are
+    //! those following its name in the SPICE netlist. Returns 0 if they are not valid.
+    virtual unsigned int parseNodesCount(const wxArrayString& args) const
+        { return args.size() >= getNodesCount() ? getNodesCount() : 0; }
+
 public:     // SPICE parsing functions
 
     //! Returns the character which characterizes the device in a SPICE netlist
@@ -182,6 +194,14 @@ public:     // SPICE parsing functions
     //! This function is called after all properties have been parsed.
     virtual void setModels(const svModelMap& WXUNUSED(models)) {}
 
+    //! Informs this device about the subcircuits defined in the netlist.
+    //! This function is called after all properties have been parsed.
+    virtual void setSubcircuits(const svSubcircuitMap& WXUNUSED(subcircuits)) {}
+
+    //! Returns true if there's no specific symbol for this device.
+    virtual bool isGeneric() const
+        { return false; }
+
 public:     // drawing functions
 
     // IMPORTANT: wxPoint containing 'grid positions' are points containing integer
@@ -195,7 +215,7 @@ public:     // drawing functions
     virtual void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const = 0;
 
     //! Returns the area (in grid units) used by the text written by drawWithDesc().
-    wxRect2DDouble getTextRect() const
+    virtual wxRect2DDouble getTextRect() const
         {
             // the real size depends on the font: this is an approximation
             const double height = 1;
@@ -208,6 +228,15 @@ public:     // drawing functions
             if (bottom - top >= right - left)
                 return wxRect2DDouble(right + 0.3, (top+bottom-height)/2, width, height);
             return wxRect2DDouble((left+right-width)/2, top - 0.3 - height, width, height);
+        }
+
+    //! Returns true if the text is written above this device rather than on its right.
+    virtual bool isTextAbove(unsigned int gridSpacing) const
+        {
+            // Tall parts read best with their annotation on the right.
+            // Horizontal parts keep the annotation centered above.
+            const wxRect bb = getRealBoundingBox(gridSpacing);
+            return bb.GetHeight() < bb.GetWidth();
         }
 
     //! Draws this device annotating next to it also its value.
@@ -258,9 +287,8 @@ public:     // drawing functions
             double x = bb.GetLeft();
             double y = bb.GetTop() - textH - gap;
 
-            // Tall parts read best with their annotation on the right.
-            // Horizontal parts keep the annotation centered above.
-            if (bb.GetHeight() >= bb.GetWidth())
+            const bool above = isTextAbove(gridSpacing);
+            if (!above)
             {
                 x = bb.GetRight() + gap;
                 y = bb.GetTop() + (bb.GetHeight() - textH) / 2.0;
@@ -274,18 +302,14 @@ public:     // drawing functions
             if (!name.empty())
             {
                 gc->SetFont(nameFont, *wxBLACK);
-                const double lineX = bb.GetHeight() >= bb.GetWidth()
-                    ? x
-                    : x + (textW-nameW)/2.0;
+                const double lineX = above ? x + (textW-nameW)/2.0 : x;
                 gc->DrawText(name, lineX, y);
                 y += nameH + lineGap;
             }
             if (showDetail)
             {
                 gc->SetFont(detailFont, *wxBLACK);
-                const double lineX = bb.GetHeight() >= bb.GetWidth()
-                    ? x
-                    : x + (textW-detailW)/2.0;
+                const double lineX = above ? x + (textW-detailW)/2.0 : x;
                 gc->DrawText(detail, lineX, y);
             }
             return area;
@@ -313,6 +337,11 @@ public:     // drawing functions
                     return getRelativeGridNodePosition(i);
             return svInvalidPoint;
         }
+
+    //! Returns the points (relative to the zero-th node) covered by the body of this device,
+    //! excluding its nodes. Wires cannot pass there.
+    virtual std::vector<wxPoint> getBodyPoints() const
+        { return {}; }
 
     virtual int getTopmostGridNodePosition() const = 0;
     virtual int getLeftmostGridNodePosition() const = 0;
@@ -886,6 +915,9 @@ public:
 
     unsigned int getNodesCount() const override { return 3; }
 
+    std::vector<wxPoint> getBodyPoints() const override
+        { return { (getRelativeGridNodePosition(0u) + getRelativeGridNodePosition(2u)) / 2 }; }
+
     wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override
     {
         // NOTE:
@@ -1281,10 +1313,6 @@ public:
 class svSource : public svTwoPolesDevice
 {
 protected:
-    //! Truncates texts too long for a schematic, e.g. the definition of a PWL source.
-    static wxString shortenText(const wxString& text)
-        { return text.size() > 24 ? text.Left(22) + "..." : text; }
-
     //! The graphics paths. Filled by initGraphics(), they're used by draw() for painting.
     static wxGraphicsPath s_pathIndipendent,    // a circle
                           s_pathDipendent,      // a rombo
@@ -1348,6 +1376,18 @@ public:
         s_pathDipendent.UnRef();
         s_pathCurrentArrow.UnRef();
         s_pathVoltageSigns.UnRef();
+    }
+
+    //! Returns true if the given property is the beginning of the definition of a
+    //! controlled source which is not linear, e.g. "VALUE={...}" or "POLY(2)".
+    static bool isExpression(const wxString& prop)
+    {
+        static constexpr std::array keywords = { "VALUE", "TABLE", "LAPLACE", "FREQ", "POLY" };
+        return std::ranges::any_of(keywords, [&](const char* keyword) {
+            wxString rest;
+            return prop.Upper().StartsWith(keyword, &rest) &&
+                   (rest.empty() || rest[0] == '=' || rest[0] == '(' || rest[0] == '{');
+        });
     }
 
     void drawCurrentArrow(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
@@ -1605,7 +1645,6 @@ public:
     //  E|G{name} {+node} {-node} POLY(dim) {inputs X} {coeff k0,k1,...} [IC=value]
     bool parseSPICEProperty(unsigned int j, const std::string& prop) override
     {
-        wxString strtemp;
         svString str(prop);
 
         if (!m_value.empty())
@@ -1613,16 +1652,10 @@ public:
 
         if (j == 0)
         {
-            static const char* keywords[] = { "VALUE", "TABLE", "LAPLACE", "FREQ", "POLY" };
-            for (auto& keyword : keywords)
-                if (str.Upper().StartsWith(keyword, &strtemp) &&
-                    (strtemp.empty() || strtemp[0] == '=' || strtemp[0] == '(' || strtemp[0] == '{'))
-                {
-                    m_value = prop;
-                    return true;
-                }
-
-            m_ctrlNode1 = prop;
+            if (isExpression(str))
+                m_value = prop;
+            else
+                m_ctrlNode1 = prop;
         }
         else if (j == 1)
             m_ctrlNode2 = prop;
@@ -1685,7 +1718,232 @@ public:
     }
 };
 
-// TODO svCurrentControlledSource
+//! Abstract class for the sources controlled by the current which flows in a voltage source.
+class svCurrentControlledSource : public svSource
+{
+    double m_gain = 0;
+    std::string m_value;
+    std::string m_ctrlSource;
+
+private:     // serialization functions
+    friend class boost::serialization::access;
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+        {
+            ar & boost::serialization::base_object<svSource>(*this);
+            ar & m_gain;
+            ar & m_value;
+            ar & m_ctrlSource;
+        }
+
+public:
+    wxString getDescription() const override
+        {
+            if (!m_value.empty())
+                return shortenText(m_value);
+            if (m_ctrlSource.empty())
+                return "";
+
+            const wxString ctrl = wxString::Format("I(%s)", m_ctrlSource);
+            return m_gain != 0 ? svString::formatValue(m_gain) + "*" + ctrl : ctrl;
+        }
+
+    // SPICE line for such kind of devices is something like:
+    //  F|H{name} {+node} {-node} {vsource name} {gain}
+    //  F|H{name} {+node} {-node} POLY(dim) {vsource names} {coeff k0,k1,...}
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
+    {
+        if (!m_value.empty())
+            return true;       // discard every other property: this is not a linear source
+
+        if (j == 0)
+            (isExpression(prop) ? m_value : m_ctrlSource) = prop;
+        else if (j == 1)
+            svString(prop).getValue(&m_gain);   // it may also be an expression: in that case it's ignored
+        return true;
+    }
+
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
+        { return getRealBoundingBoxFromPath(s_pathDipendent, gridSpacing); }
+};
+
+class svFSource : public svCurrentControlledSource
+{
+private:     // serialization functions
+    friend class boost::serialization::access;
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+        { ar & boost::serialization::base_object<svCurrentControlledSource>(*this); }
+
+public:
+    char getSPICEid() const override { return 'F'; }
+    std::string getHumanReadableDesc() const override { return "CURRENT-CONTROLLED CURRENT SOURCE"; }
+    svBaseDevice* clone() const override { return new svFSource(*this); }
+
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
+    {
+        setupGC(gc, gridSpacing, pen);
+        gc->StrokePath(s_pathDipendent);
+        drawCurrentArrow(gc, gridSpacing, pen);
+    }
+};
+
+class svHSource : public svCurrentControlledSource
+{
+private:     // serialization functions
+    friend class boost::serialization::access;
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+        { ar & boost::serialization::base_object<svCurrentControlledSource>(*this); }
+
+public:
+    char getSPICEid() const override { return 'H'; }
+    std::string getHumanReadableDesc() const override { return "CURRENT-CONTROLLED VOLTAGE SOURCE"; }
+    svBaseDevice* clone() const override { return new svHSource(*this); }
+
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
+    {
+        setupGC(gc, gridSpacing, pen);
+        gc->StrokePath(s_pathDipendent);
+        gc->StrokePath(s_pathVoltageSigns);
+    }
+};
+
+//! A source defined by an expression:  B{name} {+node} {-node} I|V={expression}
+class svBehavioralSource : public svSource
+{
+    std::string m_expression;
+
+    bool isCurrent() const
+        { return !m_expression.empty() && std::toupper((unsigned char)m_expression[0]) == 'I'; }
+
+private:     // serialization functions
+    friend class boost::serialization::access;
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+        {
+            ar & boost::serialization::base_object<svSource>(*this);
+            ar & m_expression;
+        }
+
+public:
+    wxString getDescription() const override
+        { return shortenText(m_expression); }
+
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override
+    {
+        m_expression += (j > 0 ? " " : "") + prop;
+        return true;
+    }
+
+    char getSPICEid() const override { return 'B'; }
+    std::string getHumanReadableDesc() const override { return "BEHAVIORAL SOURCE"; }
+    svBaseDevice* clone() const override { return new svBehavioralSource(*this); }
+
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override
+    {
+        setupGC(gc, gridSpacing, pen);
+        gc->StrokePath(s_pathDipendent);
+        if (isCurrent())
+            drawCurrentArrow(gc, gridSpacing, pen);
+        else
+            gc->StrokePath(s_pathVoltageSigns);
+    }
+
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override
+        { return getRealBoundingBoxFromPath(s_pathDipendent, gridSpacing); }
+};
+
+// ----------------------------------------------------------------------------
+// blocks
+// ----------------------------------------------------------------------------
+
+//! A box with a pin for each node: it's used for the instances of subcircuits (X) and for the
+//! devices without a specific symbol.
+class svBlock : public svBaseDevice
+{
+    char m_id;
+
+    //! The name of the subcircuit or all the properties of the other devices.
+    std::string m_text;
+
+    //! The names of the pins; if empty, their numbers are used.
+    std::vector<std::string> m_pinNames;
+
+    //! The positions of the pins with SVR_0, computed when needed by getPins().
+    mutable std::vector<wxPoint> m_pins;
+
+    const std::vector<wxPoint>& getPins() const;
+
+    //! Returns the width of the box, including the pins, with SVR_0.
+    int getWidth() const;
+
+    wxString getPinName(size_t idx) const;
+
+    //! Returns the body with the current rotation, relative to the zero-th node, in grid units.
+    wxRect2DDouble getBodyRect() const;
+
+    //! Returns the area with all the pins, relative to the zero-th node.
+    struct Extents { int left, top, right, bottom; };
+    Extents getExtents() const;
+
+private:     // serialization functions
+    friend class boost::serialization::access;
+
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int WXUNUSED(version))
+    {
+        ar & boost::serialization::base_object<svBaseDevice>(*this);
+
+        int id = m_id;
+        ar & id;
+        ar & m_text;
+        ar & m_pinNames;
+        if (id < 'A' || id > 'Z' || m_nodes.empty() ||
+            (!m_pinNames.empty() && m_pinNames.size() != m_nodes.size()))
+            throw boost::archive::archive_exception(boost::archive::archive_exception::input_stream_error);
+        m_id = id;
+        m_pins.clear();
+    }
+
+public:
+    //! The devices drawn as blocks, besides the instances of subcircuits.
+    static constexpr std::string_view GENERIC_IDS = "ANOPSTUWYZ";
+
+    explicit svBlock(char id = 'X') : m_id(id) {}
+
+    unsigned int getNodesCount() const override { return m_nodes.size(); }
+    unsigned int parseNodesCount(const wxArrayString& args) const override;
+    bool parseSPICEProperty(unsigned int j, const std::string& prop) override;
+    void setSubcircuits(const svSubcircuitMap& subcircuits) override;
+
+    wxString getDescription() const override { return shortenText(m_text); }
+    char getSPICEid() const override { return m_id; }
+    std::string getHumanReadableDesc() const override;
+    bool isGeneric() const override { return m_id != 'X'; }
+    svBaseDevice* clone() const override { return new svBlock(*this); }
+
+    //! Returns true if the given pin is on the right side with SVR_0.
+    bool isRightPin(unsigned int nodeIdx) const;
+
+    wxPoint getRelativeGridNodePosition(unsigned int nodeIdx) const override;
+    wxPoint getRelativeGridNodeDirection(unsigned int nodeIdx) const override;
+    std::vector<wxPoint> getBodyPoints() const override;
+
+    int getTopmostGridNodePosition() const override { return getExtents().top; }
+    int getLeftmostGridNodePosition() const override { return getExtents().left; }
+    int getRightmostGridNodePosition() const override { return getExtents().right; }
+    int getBottommostGridNodePosition() const override { return getExtents().bottom; }
+
+    wxRect2DDouble getTextRect() const override;
+    bool isTextAbove(unsigned int WXUNUSED(gridSpacing)) const override { return true; }
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const override;
+    wxRect getRealBoundingBox(unsigned int gridSpacing) const override;
+};
 
 // version 1: added svIndipendentSource::m_bHasValue and m_waveform
 BOOST_CLASS_VERSION(svIndipendentSource, 1)
@@ -1728,6 +1986,12 @@ public:
         ar.template register_type<svJFET>();
         ar.template register_type<svGSource>();
         ar.template register_type<svESource>();
+
+        // NOTE: the order is part of the file format: append the new devices here
+        ar.template register_type<svFSource>();
+        ar.template register_type<svHSource>();
+        ar.template register_type<svBehavioralSource>();
+        ar.template register_type<svBlock>();
     }
 
     static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing);

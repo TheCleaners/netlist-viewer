@@ -42,7 +42,7 @@ constexpr int COST_BEND = 25;
 constexpr int COST_CROSSING = 30;
 constexpr int COST_WRONG_EXIT = 15;     // the wire does not leave a pin in its natural direction
 constexpr int COST_NEAR_PIN = 20;       // the wire passes in front of a pin of another net
-constexpr int COST_OVER_TEXT = 90;      // the wire passes over the description of a device
+constexpr int COST_OVER_TEXT = 150;     // the wire passes over the description of a device
 
 // free space left around the devices for the wires, in grid units
 constexpr int MARGIN = 8;
@@ -232,20 +232,13 @@ void Router::addDevice(const svBaseDevice* dev)
     const wxPoint first = pos + dev->getRelativeGridNodePosition(0u);
 
     // the body of the device
-    if (dev->getNodesCount() == 1)
+    if (const auto body = dev->getBodyPoints(); !body.empty())
+        for (const wxPoint& pt : body)
+            blockPoint(pos + pt);
+    else if (dev->getNodesCount() == 1)
         blockEdge(first, first - dev->getRelativeGridNodeDirection(0));
-    else if (dev->getNodesCount() == 2)
-        blockEdge(first, pos + dev->getRelativeGridNodePosition(1u));
     else
-    {
-        const wxPoint gate = pos + dev->getRelativeGridNodePosition(1u);
-        const wxPoint last = pos + dev->getRelativeGridNodePosition(2u);
-        const wxPoint center((first.x+last.x)/2, (first.y+last.y)/2);
-        blockPoint(center);
-        blockEdge(first, center);
-        blockEdge(center, last);
-        blockEdge(gate, center);
-    }
+        blockEdge(first, pos + dev->getRelativeGridNodePosition(1u));
 
     if (dev->getSPICEid() != 0)
         addText(dev->getTextRect());
@@ -259,6 +252,14 @@ void Router::addDevice(const svBaseDevice* dev)
             blockPoint(pt);
             blockPoint(marker);
             blockEdge(pt, marker);
+
+            // the name of the power supply is after the horizontal markers
+            const wxPoint direction = marker - pt;
+            if (direction.y == 0 && dev->getNode(i) != svGroundNode)
+            {
+                const double width = 0.22*dev->getNode(i).size() + 0.2;
+                addText(wxRect2DDouble(direction.x > 0 ? marker.x : marker.x - width, marker.y - 0.3, width, 0.6));
+            }
         }
 }
 
