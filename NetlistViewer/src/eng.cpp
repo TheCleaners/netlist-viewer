@@ -1,7 +1,7 @@
 /* Print a floating-point number in engineering notation */
 /* Documentation: http://www.cs.tut.fi/~jkorpela/c/eng.html */
 
-#define MICRO "�"
+#define MICRO "u"      /* plain ASCII, same letter used by SPICE */
 
 #define PREFIX_START (-24)
 /* Smallest power of ten for which there is a prefix defined.
@@ -14,6 +14,7 @@
 
 #define PREFIX_END      (PREFIX_START+(int)((sizeof(prefix)/sizeof(char *)-1)*3))
 
+/* "digits" is the number of significant digits; it must be >= 3 */
 std::string eng(double value, int digits, int numeric)
 {
     static const char *prefix[] = {
@@ -21,44 +22,37 @@ std::string eng(double value, int digits, int numeric)
       "k", "M", "G", "T", "P", "E", "Z", "Y"
     }; 
 
-    int expof10;
+    if (value == 0.)
+        return "0";
 
-    char result[100] = { 0 };
-    char *res = result;
-
+    std::string sign;
     if (value < 0.)
     {
-        *res++ = '-';
+        sign = "-";
         value = -value;
     }
-    if (value == 0.)
+
+    int expof10 = (int)floor(log10(value)/3)*3;
+    value /= pow(10., expof10);
+
+    // would the mantissa be rounded up to 1000?
+    if (value >= 1000. - 0.5*pow(10., 3-digits))
     {
-        return "0.0";
+        value /= 1000.;
+        expof10 += 3;
     }
 
-    expof10 = (int) log10(value);
-    if(expof10 > 0)
-        expof10 = (expof10/3)*3;
-    else
-        expof10 = (-expof10+3)/3*(-3); 
+    // NOTE: %g drops the trailing zeros
+    char mantissa[50], exponent[20];
+    snprintf(mantissa, sizeof(mantissa), "%.*g", digits, value);
 
-    value *= pow(10,-expof10);
+    if (numeric || expof10 < PREFIX_START || expof10 > PREFIX_END)
+    {
+        snprintf(exponent, sizeof(exponent), "e%d", expof10);
+        return sign + mantissa + exponent;
+    }
 
-    if (value >= 1000.)
-        { value /= 1000.0; expof10 += 3; }
-    else if(value >= 100.0)
-        digits -= 2;
-    else if(value >= 10.0)
-        digits -= 1;
-
-    if (digits < 1)
-        digits = 1;
-
-    if (numeric || (expof10 < PREFIX_START) ||    
-        (expof10 > PREFIX_END))
-        sprintf(res, "%.*fe%d", digits-1, value, expof10); 
-    else
-        sprintf(res, "%.*f %s", digits-1, value, 
-                prefix[(expof10-PREFIX_START)/3]);
-    return result;
+    if (expof10 == 0)
+        return sign + mantissa;
+    return sign + mantissa + " " + prefix[(expof10-PREFIX_START)/3];
 }

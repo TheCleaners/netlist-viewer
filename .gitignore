@@ -1,5 +1,6 @@
 NetlistViewer/build/linux/gcc/
 NetlistViewer/build/linux/NetlistViewer
+NetlistViewer/build/linux/test_parser
 NetlistViewer/build/win/x64
 NetlistViewer/build/win/.vs
 NetlistViewer/build/win/*.pdb

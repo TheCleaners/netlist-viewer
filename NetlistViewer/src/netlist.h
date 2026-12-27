@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 
 #include <wx/graphics.h>
 
@@ -41,6 +42,9 @@ typedef boost::adjacency_matrix<boost::undirectedS> svUGraph;
 typedef std::string svNode;
 typedef std::vector<svBaseDevice*> svBaseDeviceArray;
 typedef std::vector<svCircuit> svCircuitArray;
+
+//! Maps the (uppercase) name of each SPICE model to its (uppercase) type, e.g. "PNP".
+typedef std::map<std::string, std::string> svModelMap;
 
 enum svRotation
 {
@@ -141,14 +145,9 @@ public:
     svString(const wxString& str) : wxString(str) {}
     svString(const char* str) : wxString(str) {}
 
-    //! Returns true if this string starts with a character contained in the
-    //! given string @a str. If it does, returns how many characters at the
-    //! beginning of the string are contained in @a str.
-    bool startsWithOneOf(const std::string& str, unsigned int* len = NULL) const;
-
     //! Parses this string as if it contains a SPICE value.
     //! SPICE values are written either in scientific format (xxxEyyy)
-    //! or using unit multipliers (xxxU).
+    //! or using unit multipliers (xxxU). Returns false if this string isn't a value.
     bool getValue(double* res) const;
 
     //! Returns a string containing a number formatted in engineering format.
@@ -187,6 +186,11 @@ class svCircuit
     void assign(const svCircuit& tocopy);
     void release();
 
+    //! Throws an archive_exception if the devices just loaded from an archive are not valid.
+    void checkLoadedDevices();
+    void forgetDevices()
+        { m_devices.clear(); }
+
 private:     // serialization functions
 
     friend class boost::serialization::access;
@@ -197,7 +201,21 @@ private:     // serialization functions
         ar & m_name;
         ar & m_nodes;
         ar & m_bb;
-        ar & m_devices;
+
+        try {
+            ar & m_devices;
+        }
+        catch (...)
+        {
+            // when loading a corrupted archive we don't know which pointers are valid:
+            // leak these devices rather than risk to delete an invalid pointer
+            if (Archive::is_loading::value)
+                forgetDevices();
+            throw;
+        }
+
+        if (Archive::is_loading::value)
+            checkLoadedDevices();
     }
 
 public:
@@ -289,6 +307,9 @@ public:     // parser functions
     //! Parses the given lines as a SPICE description of a SUBCKT.
     bool parseSPICESubCkt(const wxArrayString& lines, 
                           size_t startIdx, size_t endIdx);
+
+    //! Informs all devices about the models defined in the netlist.
+    void setModels(const svModelMap& models);
 };
 
 
@@ -305,6 +326,9 @@ public:
     
     //! Loads a SPICE netlist and returns the array of parsed subcircuits.
     bool load(svCircuitArray& ret, const std::string& filename);
+
+    //! Parses the text of a SPICE netlist and returns the array of parsed subcircuits.
+    bool parse(svCircuitArray& ret, const wxString& netlist);
 };
 
 

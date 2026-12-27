@@ -55,6 +55,9 @@ protected:
 
     wxRect getRealBoundingBoxFromPath(const wxGraphicsPath& path, unsigned int gridSpacing) const
         {
+            if (path.IsNull())
+                return wxRect(m_position*gridSpacing, wxSize(0,0));
+
             wxRect2DDouble r = path.GetBox();
             r = rotateRect(r, m_rotation);
             r.Offset(m_position*gridSpacing);
@@ -71,7 +74,12 @@ private:     // serialization functions
         ar & m_nodes;
         ar & m_name;
         ar & m_position;
-        ar & m_rotation;
+
+        int rotation = m_rotation;
+        ar & rotation;
+        if (rotation < SVR_0 || rotation > SVR_270)
+            throw boost::archive::archive_exception(boost::archive::archive_exception::input_stream_error);
+        m_rotation = svRotation(rotation);
     }
 
 public:
@@ -149,6 +157,10 @@ public:     // SPICE parsing functions
     //!   convert this to a parseProperties(const wxArrayString& props);
     //!   which receives all the strings listed after the component's node connections
     virtual bool parseSPICEProperty(unsigned int j, const std::string& prop) = 0;
+
+    //! Informs this device about the models defined in the netlist.
+    //! This function is called after all properties have been parsed.
+    virtual void setModels(const svModelMap& WXUNUSED(models)) {}
 
 public:     // drawing functions
 
@@ -427,7 +439,13 @@ public:
     }
 
     virtual wxString getDescription() const
-        { return svString::formatValue(m_value); }
+        {
+            if (m_value != 0)
+                return svString::formatValue(m_value);
+            if (!m_modelName.empty())
+                return m_modelName;
+            return wxString::Format("%c%s", getSPICEid(), m_name);
+        }
 
     // SPICE line for such kind of devices is something like:
     //   L|C|R{name} {+node} {-node} [model] {value} [IC={initial}]
@@ -437,12 +455,7 @@ public:
         svString str(prop);
         double temp;
 
-        if (str.getValue(&temp))
-        {
-            // this must be the {value} property...
-            m_value = temp;
-        }
-        else if (str.Upper().StartsWith("IC=", &strtemp))
+        if (str.Upper().StartsWith("IC=", &strtemp))
         {
             // this must be the initial condition property...
             if (!svString(strtemp).getValue(&temp))
@@ -452,16 +465,23 @@ public:
             }
 
             m_ic = temp;
+            return true;
         }
-        else if (j == 0)        // is this the first property after the node list?
+
+        // the value can be written also as e.g. "R=1k"
+        if (str.Upper().StartsWith(wxString::Format("%c=", getSPICEid())))
+            str = str.Mid(2);
+        else if (str.Contains("="))
+            return true;            // some other property, e.g. a temperature coefficient
+
+        if (str.getValue(&temp))
         {
-            m_modelName = prop;
+            // this must be the {value} property...
+            if (m_value == 0)
+                m_value = temp;
         }
-        else
-        {
-            wxLogError("Invalid value for %s: %s", getHumanReadableDesc(), prop);
-            return false;
-        }
+        else if (j == 0)            // is this the first property after the node list?
+            m_modelName = str.ToStdString();
 
         return true;
     }
@@ -638,6 +658,18 @@ private:     // serialization functions
 public:
     svDiode() {}
 
+    // SPICE line for such kind of devices is something like:
+    //   D{name} {+node} {-node} {model} [{area}] [OFF] [IC={initial}]
+    bool parseSPICEProperty(unsigned int j, const std::string& prop)
+    {
+        if (j == 0)
+            m_modelName = prop;     // NOTE: it may look like a value, e.g. "1N"
+        else if (wxString(prop).Upper().StartsWith("IC="))
+            return svPassiveDevice::parseSPICEProperty(j, prop);
+
+        return true;
+    }
+
     char getSPICEid() const { return 'D'; }
     std::string getHumanReadableDesc() const { return "DIODE"; }
     svBaseDevice* clone() const { return new svDiode(*this); }
@@ -709,6 +741,10 @@ public:
     {
         m_bNChannel = true;
     }
+
+    //! Returns true for N-channel (or NPN) transistors.
+    bool isNChannel() const
+        { return m_bNChannel; }
 
     unsigned int getNodesCount() const { return 3; }
 
@@ -795,13 +831,36 @@ public:
     //    J{name} {d} {g} {s} {model} [{area]}
     //    M{name} {d} {g} {s} {sub} {mdl}  [L={value}]  [W={value}]
     //    Q{name} {c} {b} {e} [{subs}] {model} [{area}]
-    bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& prop)
+    bool parseSPICEProperty(unsigned int j, const std::string& prop)
     {
-        m_modelName = prop;
+        double temp;
+        const wxString str(prop);
 
-        // FIXME: set m_bNChannel
+        // the first property is the model name or, if there's another name after it,
+        // the bulk/substrate node
+        if (j == 0)
+            m_modelName = prop;
+        else if (j == 1 && !str.Contains("=") && str.Upper() != "OFF" && !svString(str).getValue(&temp))
+            m_modelName = prop;
 
         return true;
+    }
+
+    void setModels(const svModelMap& models)
+    {
+        const wxString name = wxString(m_modelName).Upper();
+        const svModelMap::const_iterator it = models.find(name.ToStdString());
+        if (it != models.end())
+        {
+            const wxString type(it->second);
+            m_bNChannel = !(type.StartsWith("P") || type == "LPNP");
+        }
+        else
+        {
+            // the model is not defined in this netlist: the best we can do is to look at its name
+            m_bNChannel = !(name.Contains("PNP") || name.Contains("PMOS") ||
+                            name.Contains("PJF") || name.Contains("PFET") || name.Contains("PCH"));
+        }
     }
 };
 
@@ -1002,24 +1061,63 @@ public:
     std::string getHumanReadableDesc() const { return "JFET"; }
     svBaseDevice* clone() const { return new svJFET(*this); }
 
-    static void initGraphics(wxGraphicsContext* WXUNUSED(gc), unsigned int WXUNUSED(gridSpacing))
+    static void initGraphics(wxGraphicsContext* gc, unsigned int gridSpacing)
     {
-        /*
-        const wxRealPoint& collectorPos = getDrainGridNodePosition();
-        const wxRealPoint& basePos = getGateGridNodePosition()*gridSpacing;
-        const wxRealPoint& emitterPos = getSourceGridNodePosition()*gridSpacing;
-        double w = 2*gridSpacing/3.0, l = gridSpacing/3.0,
-               oxw = gridSpacing/10.0;
-        */
-        // TODO
+        const wxRealPoint& drainPos = getDrainGridNodePosition();
+        const wxRealPoint& gatePos = getGateGridNodePosition()*gridSpacing;
+        const wxRealPoint& sourcePos = getSourceGridNodePosition()*gridSpacing;
+        double w = gridSpacing/2.0, l = gridSpacing/3.0,
+               ext = gridSpacing/10.0;
+
+        s_path = gc->CreatePath();
+        wxASSERT(!s_path.IsNull());
+
+        // the channel
+        drawLine(s_path, gatePos + wxRealPoint(w, -l-ext), gatePos + wxRealPoint(w, l+ext));
+
+        // the two horizontal lines
+        drawLine(s_path, gatePos + wxRealPoint(w, -l), wxRealPoint(drainPos.x, gatePos.y-l));
+        drawLine(s_path, gatePos + wxRealPoint(w, l), wxRealPoint(sourcePos.x, gatePos.y+l));
+
+        // wire lines
+        drawLine(s_path, gatePos, gatePos + wxRealPoint(w, 0));
+        drawLine(s_path, drainPos, wxRealPoint(drainPos.x, gatePos.y-l));
+        drawLine(s_path, sourcePos, wxRealPoint(sourcePos.x, gatePos.y+l));
+
+        s_pathArrow = gc->CreatePath();
+        wxASSERT(!s_pathArrow.IsNull());
+
+        const double arrowSz = gridSpacing/10.0;
+        s_pathArrow.MoveToPoint(-arrowSz*2,-arrowSz);
+        s_pathArrow.AddLineToPoint(-arrowSz*2,+arrowSz);
+        s_pathArrow.AddLineToPoint(0,0);
+        s_pathArrow.CloseSubpath();
     }
 
     static void releaseGraphics()
         { s_path.UnRef(); s_pathArrow.UnRef(); }
 
-    void draw(wxGraphicsContext* WXUNUSED(gc), unsigned int WXUNUSED(gridSpacing), const wxPen& WXUNUSED(pen)) const
+    void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const
     {
-        // TODO
+        const wxRealPoint& gatePos = getGateGridNodePosition()*gridSpacing;
+        double w = gridSpacing/2.0;
+
+        // draw the symbol
+        setupGC(gc, gridSpacing, pen);
+        gc->StrokePath(s_path);
+
+        // draw the arrow on the gate; it points toward the channel for N-channel devices
+        wxGraphicsMatrix m = gc->GetTransform();
+        gc->SetBrush(wxBrush(pen.GetColour()));
+        if (m_bNChannel)
+            m.Translate(gatePos.x+w, gatePos.y);
+        else
+        {
+            m.Translate(gatePos.x+w-gridSpacing/5.0, gatePos.y);
+            m.Rotate(M_PI);
+        }
+        gc->SetTransform(m);
+        gc->FillPath(s_pathArrow, wxODDEVEN_RULE);
     }
 
     wxRect getRealBoundingBox(unsigned int gridSpacing) const
@@ -1126,6 +1224,9 @@ class svIndipendentSource : public svSource
 {
     double m_value;
 
+    //! Used only while parsing: true if the remaining properties must be ignored.
+    bool m_bValueParsed;
+
 private:     // serialization functions
     friend class boost::serialization::access;
 
@@ -1137,37 +1238,27 @@ private:     // serialization functions
         }
 
 public:
-    svIndipendentSource() {}
+    svIndipendentSource() { m_value = 0; m_bValueParsed = false; }
 
     // SPICE line for such kind of devices is something like:
     // I|V{name} {+node} {-node} [[DC] {value}] [AC {mag} [{phase}]]
+    // I|V{name} {+node} {-node} [[DC] {value}] {waveform}
     bool parseSPICEProperty(unsigned int WXUNUSED(j), const std::string& prop)
     {
-        wxString strtemp;
         svString str(prop);
         double temp;
 
-        if (str.getValue(&temp))
-        {
-            // this must be the {value} property...
-            m_value = temp;
-        }
-        else if (str.Upper().StartsWith("DC=", &strtemp))
-        {
-            // this must be the DC value property...
-            if (!svString(strtemp).getValue(&temp))
-            {
-                wxLogError("Invalid initial condition for %s: %s", getHumanReadableDesc(), strtemp);
-                return false;
-            }
+        if (m_bValueParsed || str.Upper() == "DC")
+            return true;
 
+        if (str.Upper().StartsWith("DC="))
+            str = str.Mid(3);
+
+        // if this is not a number, then it's an expression, the AC keyword or a
+        // waveform like SIN(...): they are not supported and are ignored
+        if (str.getValue(&temp))
             m_value = temp;
-        }
-        else
-        {
-            wxLogError("Invalid value for %s: %s", getHumanReadableDesc(), prop);
-            return false;
-        }
+        m_bValueParsed = true;
 
         return true;
     }
@@ -1311,7 +1402,7 @@ private:     // serialization functions
         }
 
 public:
-    svVoltageControlledSource() {}
+    svVoltageControlledSource() { m_gain = 0; }
 
     // SPICE line for such kind of devices is something like:
     //  E|G{name} {+node} {-node} {+cntrl} {-cntrl} {gain}
@@ -1326,31 +1417,25 @@ public:
         svString str(prop);
 
         if (!m_value.empty())
-            return true;       // discard every other property: this is a VALUE-defined source
+            return true;       // discard every other property: this is not a linear source
 
-        if (str.Upper().StartsWith("VALUE", &strtemp))
+        if (j == 0)
         {
-            // this must be the {value} property...
-            m_value = strtemp;
-        }
-        else if (j == 0)
-        {
+            static const char* keywords[] = { "VALUE", "TABLE", "LAPLACE", "FREQ", "POLY" };
+            for (size_t i=0; i<WXSIZEOF(keywords); i++)
+                if (str.Upper().StartsWith(keywords[i], &strtemp) &&
+                    (strtemp.empty() || strtemp[0] == '=' || strtemp[0] == '(' || strtemp[0] == '{'))
+                {
+                    m_value = prop;
+                    return true;
+                }
+
             m_ctrlNode1 = prop;
         }
         else if (j == 1)
-        {
             m_ctrlNode2 = prop;
-        }
-        else if (j == 2 && !m_ctrlNode1.empty() && !m_ctrlNode2.empty())
-        {
-            if (!str.getValue(&m_gain))
-                return false;
-        }
-        else
-        {
-            wxLogError("Invalid value for %s: %s", getHumanReadableDesc(), prop);
-            return false;
-        }
+        else if (j == 2)
+            str.getValue(&m_gain);      // it may also be an expression: in that case it's ignored
 
         return true;
     }

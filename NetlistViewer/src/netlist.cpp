@@ -49,37 +49,6 @@
 wxPoint svInvalidPoint = wxPoint(-1e9, -1e9);
 svNode svGroundNode = svNode("0");      // SPICE conventional name for GND
 
-#define ALLOWED_CHARS       "0123456789.+-"
-
-struct {
-    const char* postfixShort;
-    const char* postfixLong;
-    double multiplier;
-} g_mult[] = 
-{
-    { "F", "FEMTO", 1e-15 },
-    { "P", "PICO", 1e-12 },
-    { "N", "NANO", 1e-9 },
-    { "U", "MICRO", 1e-6 },
-    { "M", "MILLI", 1e-3 },
-    { "K", "KILO", 1e3 },
-    { "MEG", "MEGA", 1e6 },
-    { "G", "GIGA", 1e9 },
-    { "T", "TERA", 1e12 }
-};
-
-struct {
-    const char* nameShort;
-    const char* nameLong;
-} g_units[] = 
-{
-    { "F", "FARAD" },
-    { "OHM", "" },
-    { "H", "HENRY" },
-    { "A", "AMPERE" },
-    { "V", "VOLT" }
-};
-
 // ----------------------------------------------------------------------------
 // svString
 // ----------------------------------------------------------------------------
@@ -90,139 +59,129 @@ extern std::string eng(double value, int digits, int numeric);
 /* static */
 svString svString::formatValue(double v)
 {
-    return svString(eng(v, 2, 0));
+    return svString(eng(v, 4, 0));
 }
 
-bool svString::startsWithOneOf(const std::string& str, unsigned int* len) const
+static bool isDigit(const wxUniChar& c)
 {
-    if (len) 
-        *len = 0;
-
-    for (size_t i=0; i<this->size(); i++)
-    {
-        bool ok = false;
-        for (size_t j=0; j<str.size(); j++)
-        {
-            if (at(i) == str.at(j))
-            {
-                ok = true;
-                break;
-            }
-        }
-
-        if (i == 0 && !len)
-            return ok;
-        else if (ok)
-            (*len)++;
-        else if (!ok)
-            break;
-    }
-
-    return true;
+    return c >= '0' && c <= '9';
 }
 
 bool svString::getValue(double *res) const
 {
-    unsigned int numlen;
-    if (!startsWithOneOf(ALLOWED_CHARS, &numlen))
-    {
-        *res = 0;
+    *res = 0;
+
+    // find the end of the number: [+-]digits[.digits][E[+-]digits]
+    const size_t len = size();
+    size_t i = 0, digits = 0;
+    if (i < len && (at(i) == '+' || at(i) == '-'))
+        i++;
+    for (; i < len && isDigit(at(i)); i++)
+        digits++;
+    if (i < len && at(i) == '.')
+        for (i++; i < len && isDigit(at(i)); i++)
+            digits++;
+    if (digits == 0)
         return false;
-    }
 
-    double firstPart = atof(substr(0, numlen).c_str());
-    std::string secondPartStr;
-    for (size_t i=numlen; i<size(); i++)
-        secondPartStr.push_back(toupper(at(i)));
-
-    if (secondPartStr.size() == 0)
+    if (i < len && (at(i) == 'e' || at(i) == 'E'))
     {
-        *res = firstPart;
-        return true;
-    }
-
-    std::string thirdPartStr;
-    double secondPart;
-    if (secondPartStr.at(0) == 'E')
-    {
-        if (!svString(secondPartStr.substr(1)).startsWithOneOf(ALLOWED_CHARS, &numlen))
+        size_t j = i+1;
+        if (j < len && (at(j) == '+' || at(j) == '-'))
+            j++;
+        if (j < len && isDigit(at(j)))
         {
-            *res = 0;
+            while (j < len && isDigit(at(j)))
+                j++;
+            i = j;
+        }
+    }
+
+    double number;
+    if (!wxString(substr(0, i)).ToCDouble(&number))
+        return false;
+
+    // what follows must be made only of letters: an optional multiplier and the
+    // measurement unit, which SPICE ignores. Note that this excludes model names
+    // like "1N4148" or "2N2222".
+    wxString suffix(substr(i));
+    suffix.Replace(wxString(wxUniChar(0x00B5)), "U");       // micro sign
+    suffix.Replace(wxString(wxUniChar(0x03BC)), "U");       // greek letter mu
+    suffix.Replace(wxString(wxUniChar(0x03A9)), "OHM");     // greek letter omega
+    suffix.Replace(wxString(wxUniChar(0x2126)), "OHM");     // ohm sign
+    suffix.MakeUpper();
+    for (size_t j=0; j<suffix.size(); j++)
+        if (suffix[j] < 'A' || suffix[j] > 'Z')
             return false;
-        }
-        
-        int exp = atoi(secondPartStr.substr(1, 1+numlen).c_str());
-        secondPart = pow(10.0, exp);
 
-        thirdPartStr = secondPartStr.substr(1+numlen);
-    }
-    else
+    // IMPORTANT: "M" means "milli" so that it must be the last one starting with M
+    static const struct {
+        const char* prefix;
+        double multiplier;
+    } mult[] =
     {
-        secondPart = 0;
-        for (size_t i=0; i<WXSIZEOF(g_mult); i++)
+        { "MEG", 1e6 },
+        { "MICRO", 1e-6 },
+        { "MILLI", 1e-3 },
+        { "MIL", 25.4e-6 },         // 1/1000 of inch
+        { "M", 1e-3 },
+        { "F", 1e-15 },
+        { "P", 1e-12 },
+        { "N", 1e-9 },
+        { "U", 1e-6 },
+        { "K", 1e3 },
+        { "G", 1e9 },
+        { "T", 1e12 }
+    };
+
+    for (size_t j=0; j<WXSIZEOF(mult); j++)
+        if (suffix.StartsWith(mult[j].prefix))
         {
-            if (wxString(secondPartStr).StartsWith(g_mult[i].postfixLong))
-            {
-                secondPart = g_mult[i].multiplier;
-                thirdPartStr = secondPartStr.substr(strlen(g_mult[i].postfixLong));
-                break;
-            }
+            number *= mult[j].multiplier;
+            break;
         }
 
-        // try searching for the "short" postfix
-        if (secondPart == 0)
-        {
-            for (size_t i=0; i<WXSIZEOF(g_mult); i++)
-            {
-                if (wxString(secondPartStr).StartsWith(g_mult[i].postfixShort))
-                {
-                    secondPart = g_mult[i].multiplier;
-                    thirdPartStr = secondPartStr.substr(strlen(g_mult[i].postfixShort));
-                    break;
-                }
-            }
-        }
-
-        if (secondPart == 0)
-        {
-            // maybe there's no multiplier (e.g. "10Volt")
-            secondPart = 1.0;
-            thirdPartStr = secondPartStr;
-        }
-    }
-
-    if (thirdPartStr.size() > 0)
-    {
-        // now we only need to parse 'thirdPartStr'...
-        std::string fourthPartStr;
-        for (size_t i=0; i<WXSIZEOF(g_units); i++)
-        {
-            if (strlen(g_units[i].nameLong) > 0 &&
-                wxString(thirdPartStr).StartsWith(g_units[i].nameLong))
-            {
-                fourthPartStr = thirdPartStr.substr(strlen(g_units[i].nameLong));
-                break;
-            }
-            if (wxString(thirdPartStr).StartsWith(g_units[i].nameShort))
-            {
-                fourthPartStr = thirdPartStr.substr(strlen(g_units[i].nameShort));
-                break;
-            }
-        }
-
-        if (fourthPartStr.size() > 0)
-            return false;       // there should be nothing more to parse!
-    }
-
-    // last, compose the parsed number:
-    *res = firstPart * secondPart;
-
+    *res = number;
     return true;
 }
 
 // ----------------------------------------------------------------------------
 // svParserSPICE
 // ----------------------------------------------------------------------------
+
+//! Removes the comment at the end of the given line and normalizes its blanks, so that
+//! it can be split at spaces and each "name = value" property is a single token.
+static wxString normalizeLine(const wxString& line)
+{
+    wxString ret(line.BeforeFirst(';'));
+    ret.Replace("\t", " ");
+    while (ret.Replace(" =", "=") > 0) {}
+    while (ret.Replace("= ", "=") > 0) {}
+
+    return ret.Trim(false /* from left */).Trim(true /* from right */);
+}
+
+//! Collects the type of all the models defined by .MODEL statements.
+static svModelMap parseModels(const wxArrayString& lines)
+{
+    svModelMap ret;
+    for (size_t i=0; i<lines.size(); i++)
+    {
+        // the statement is:  .MODEL {name} [AKO:{other name}] {type}[(]{parameters}[)]
+        wxArrayString arr = wxStringTokenize(lines[i], " (", wxTOKEN_STRTOK);
+        if (arr.size() < 3 || arr[0].Upper() != ".MODEL")
+            continue;
+
+        wxString type = arr[2].Upper();
+        if (type.StartsWith("AKO:") && arr.size() > 3)
+            type = arr[3].Upper();
+        else if (type == "VDMOS")       // the polarity is given by a flag
+            type = lines[i].Upper().Contains("PCHAN") ? "PMOS" : "NMOS";
+
+        ret[arr[1].Upper().ToStdString()] = type.ToStdString();
+    }
+    return ret;
+}
 
 bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
 {
@@ -240,14 +199,17 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
         return false;
     }
 
-    // first of all, split the file at newline boundaries
-    wxArrayString lines = wxStringTokenize(netlist_contents.GetString(), "\n");
+    return parse(ret, netlist_contents.GetString());
+}
+
+bool svParserSPICE::parse(svCircuitArray& ret, const wxString& netlist)
+{
+    // first of all, split the netlist at newline boundaries
+    wxArrayString lines = wxStringTokenize(netlist, "\n");
     wxArrayString toparse;
     for (size_t i=0; i<lines.size(); i++)
     {
-        // remove unwanted blanks from start/end of each line
-        lines[i].Trim(false /* from left */);
-        lines[i].Trim(true /* from right */);
+        lines[i] = normalizeLine(lines[i]);
 
         // discard empty lines
         if (lines[i].size() == 0)
@@ -259,7 +221,15 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
 
         // + is the continuation character in SPICE syntax
         if (lines[i].StartsWith("+"))
-            toparse.back() += lines[i].Mid(1);
+        {
+            if (toparse.empty())
+            {
+                wxLogError("Continuation line '%s' does not follow any other statement", lines[i]);
+                return false;
+            }
+
+            toparse.back() += " " + lines[i].Mid(1);
+        }
         else
             toparse.push_back(lines[i]);
     }
@@ -267,6 +237,8 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
     // FIXME: the line numbers reported in wxLogError from now on will have a 
     // "wrong" number since we removed empty lines and comment lines...
     // this should be fixed adding a toparse => lines index map table
+
+    const svModelMap models = parseModels(toparse);
 
     // handle some special SPICE statements
     // (the .SUBCKT statement)
@@ -291,7 +263,7 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
 
             if (endIdx == -1)
             {
-                wxLogError("Could not find the .ENDS statement for the .SUBCKT statement of line %d", startIdx);
+                wxLogError("Could not find the .ENDS statement for the .SUBCKT statement of line %zu", startIdx);
                 return false;
             }
 
@@ -299,6 +271,7 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
             svCircuit sub;
             if (!sub.parseSPICESubCkt(toparse, startIdx, (size_t)endIdx))
                 return false;
+            sub.setModels(models);
 
             // parse arguments of this SUBCKT statement 
             wxArrayString subckt_args = wxStringTokenize(strtemp, " ", wxTOKEN_DEFAULT);
@@ -308,8 +281,14 @@ bool svParserSPICE::load(svCircuitArray& ret, const std::string& filename)
                 subckt_args.erase(subckt_args.begin());
             }
             for (size_t j=0; j<subckt_args.size(); j++)
+            {
+                // the nodes may be followed by the parameters of the subcircuit
+                if (subckt_args[j].Upper() == "PARAMS:" || subckt_args[j].Contains("="))
+                    break;
+
                 // convert to lowercase because SPICE is case insensitive
                 sub.addExternalNode(subckt_args[j].Lower().ToStdString());
+            }
 
             // now finally we can save the parsed subcircuit
             ret.push_back(sub);
@@ -343,7 +322,7 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
         arr.erase(arr.begin());
 
         // intercept some "special" SPICE statements
-        if (comp_name == ".MODEL")
+        if (comp_name.Upper() == ".MODEL")
             continue;
 
         // first letter of the component identifies it:
@@ -354,11 +333,12 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
             return false;
         }
 
+        addDevice(dev);     // takes the ownership of the pointer
         dev->setName(comp_name.substr(1).ToStdString());
 
         if (arr.size() < dev->getNodesCount())
         {
-            wxLogError("At line %d: device '%s' is missing one (or more) of the required nodes", 
+            wxLogError("At line %zu: device '%s' is missing one (or more) of the required nodes", 
                        i, dev->getHumanReadableDesc().c_str());
             return false;
         }
@@ -382,15 +362,34 @@ bool svCircuit::parseSPICESubCkt(const wxArrayString& lines, size_t startIdx, si
             // there are additional properties device-specific:
             if (!dev->parseSPICEProperty(j, arr[j].ToStdString()))
             {
-                wxLogError("Error parsing argument '%s' of line %d: '%s'", arr[j], i, lines[i]);
+                wxLogError("Error parsing argument '%s' of line %zu: '%s'", arr[j], i, lines[i]);
                 return false;
             }
         }
-
-        addDevice(dev);
     }
 
     return true;
+}
+
+void svCircuit::setModels(const svModelMap& models)
+{
+    for (size_t i=0; i<m_devices.size(); i++)
+        m_devices[i]->setModels(models);
+}
+
+void svCircuit::checkLoadedDevices()
+{
+    std::set<svBaseDevice*> unique(m_devices.begin(), m_devices.end());
+    bool ok = unique.size() == m_devices.size() && unique.count(NULL) == 0;
+    for (size_t i=0; i<m_devices.size() && ok; i++)
+        ok = m_devices[i]->getNodes().size() == m_devices[i]->getNodesCount();
+
+    if (!ok)
+    {
+        // some pointers may be repeated: leak these devices rather than risk to delete them twice
+        m_devices.clear();
+        throw boost::archive::archive_exception(boost::archive::archive_exception::input_stream_error);
+    }
 }
 
 svUGraph svCircuit::buildGraph() const
@@ -451,7 +450,7 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
             // first place all external pins in a row
             std::vector<unsigned int> idx_external_pins;
             for (unsigned int i=0; i<m_devices.size(); i++)
-                if (std::string(typeid(*m_devices[i]).name()) == std::string("class svExternalPin"))
+                if (dynamic_cast<svExternalPin*>(m_devices[i]))
                 {
                     idx_external_pins.push_back(i);
                     m_devices[i]->setGridPosition(wxRealPoint(idx_external_pins.size(), 0));
@@ -552,6 +551,10 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
 
 void svCircuit::updateBoundingBox()
 {
+    m_bb = wxRect(0, 0, 0, 0);
+    if (m_devices.empty())
+        return;
+
     m_bb.x = m_bb.y = INT_MAX-1;
     for (size_t i=0; i<m_devices.size(); i++)
     {
@@ -681,9 +684,11 @@ std::vector<wxPoint> svCircuit::getDeviceNodesConnectedTo(const svNode& node) co
     std::vector<wxPoint> ret;
     for (size_t i = 0; i < m_devices.size(); i++)
     {
-        wxPoint pt = m_devices[i]->getRelativeGridNodePosition(node);
-        if (pt != svInvalidPoint)
-            ret.push_back(m_devices[i]->getGridPosition() + pt);
+        // NOTE: the same device can be connected more than once to the same node
+        const std::vector<svNode>& nodes = m_devices[i]->getNodes();
+        for (size_t j = 0; j < nodes.size(); j++)
+            if (nodes[j] == node)
+                ret.push_back(m_devices[i]->getGridPosition() + m_devices[i]->getRelativeGridNodePosition(j));
     }
     return ret;
 }

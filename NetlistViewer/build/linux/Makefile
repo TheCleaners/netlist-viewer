@@ -38,6 +38,7 @@ BOOST_CXXFLAGS :=
 BOOST_LDFLAGS := $(addprefix -lboost_,$(BOOST_MODULES_LIBS))
 
 COMPILER_PREFIX=gcc
+CPPDEPS=-MMD -MP
 WX_CONFIG_FLAGS=
 SPICE_VIEWER_CXXFLAGS = -std=c++11 -W -Wall -Isrc `$(WX_CONFIG) --cxxflags $(WX_CONFIG_FLAGS)` $(CXXFLAGS) $(BOOST_CXXFLAGS)
 SPICE_VIEWER_LDDFLAGS = $(LDFLAGS) $(BOOST_LDFLAGS) `$(WX_CONFIG) $(WX_CONFIG_FLAGS) --libs adv,core,base`
@@ -61,7 +62,7 @@ uninstall:
 clean: 
 	rm -f $(COMPILER_PREFIX)/*.o
 	rm -f $(COMPILER_PREFIX)/*.d
-	rm -f ./NetlistViewer
+	rm -f ./NetlistViewer ./test_parser
 
 test_for_selected_wxbuild:
 	@wx-config --list >/dev/null || ( echo "No wx-config utility found on the path. Do you have wxWidgets installed?" ; exit 1 )
@@ -84,7 +85,16 @@ $(COMPILER_PREFIX)/spice_viewer_netlist.o: ../../src/netlist.cpp
 $(COMPILER_PREFIX)/spice_viewer_devices.o: ../../src/devices.cpp
 	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) $(CPPDEPS) $<
 	
-.PHONY: all install uninstall clean
+$(COMPILER_PREFIX)/test_parser.o: ../../tests/test_parser.cpp
+	$(CXX) -c -o $@ $(SPICE_VIEWER_CXXFLAGS) -I../../src $(CPPDEPS) $<
+
+./test_parser: $(COMPILER_PREFIX)/test_parser.o $(filter-out %_app.o,$(SPICE_VIEWER_OBJECTS))
+	$(CXX) -o $@ $^ $(SPICE_VIEWER_LDDFLAGS)
+
+test: test_for_selected_wxbuild $(COMPILER_PREFIX) ./test_parser
+	./test_parser ../..
+
+.PHONY: all install uninstall clean test
 
 
 # Dependencies tracking:

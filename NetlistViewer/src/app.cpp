@@ -63,6 +63,7 @@ enum
 {
     SpiceViewer_ShowGrid = wxID_HIGHEST+1,
     SpiceViewer_OpenNVS,
+    SpiceViewer_PasteNetlist,
     SpiceViewer_Export,
     SpiceViewer_OpenNetlist = wxID_OPEN,
     SpiceViewer_Quit = wxID_EXIT,
@@ -105,6 +106,10 @@ public:
 
     void SetCircuit(const svCircuit& ckt)
     { 
+        // the device being dragged (if any) is going to be deleted
+        m_pDraggedDev = NULL;
+        m_idxDraggedDev = wxNOT_FOUND;
+
         m_ckt = ckt; 
         UpdateVirtualSize();
         UpdateGraphics();
@@ -145,12 +150,29 @@ private:        // misc vars
     wxPen m_gridPen;
     bool m_bShowGrid;
 
+    //! Moves the dragged device to the given grid position or to the closest one
+    //! which keeps it inside the visible area.
+    void MoveDraggedDevice(const wxPoint& gridPt);
+
 private:        // vars for dragging
     svBaseDevice* m_pDraggedDev;
     wxPoint m_ptDraggedDevOffset; // in pixel coords
     int m_idxDraggedDev;
 
     wxDECLARE_EVENT_TABLE();
+};
+
+// dialog where the user can paste (or type) the text of a SPICE netlist
+class PasteNetlistDialog : public wxDialog
+{
+public:
+    PasteNetlistDialog(wxWindow* parent);
+
+    wxString GetNetlist() const
+        { return m_text->GetValue(); }
+
+private:
+    wxTextCtrl* m_text;
 };
 
 // main application frame
@@ -162,6 +184,7 @@ public:
     // event handlers (these functions should _not_ be virtual)
     void OnShowGrid(wxCommandEvent& event);
     void OnOpenNetlist(wxCommandEvent& event);
+    void OnPasteNetlist(wxCommandEvent& event);
     void OnOpenNVS(wxCommandEvent& event);
     void OnExportNVS(wxCommandEvent& event);
     void OnQuit(wxCommandEvent& event);
@@ -170,6 +193,10 @@ public:
     void OnAbout(wxCommandEvent& event);
 
 private:
+    //! Shows the circuit parsed from a SPICE netlist; returns false (after logging
+    //! an error) if the given array does not contain exactly one subcircuit.
+    bool ShowParsedNetlist(svCircuitArray& subcktArray);
+
     SpiceViewerCanvas* m_canvas;
 
     wxDECLARE_EVENT_TABLE();
@@ -195,35 +222,6 @@ bool SpiceViewerApp::OnInit()
     svDeviceFactory::registerAllDevices();
     setlocale(LC_NUMERIC, "C");
 
-#define SELF_TESTS 1
-#if SELF_TESTS
-    struct {
-        const char* testString;
-        double value;
-    } test[] = 
-    {
-        { "1", 1 },
-        { "2.3", 2.3 },
-        { "2.3e-9", 2.3e-9 },
-        { "23.3n", 23.3e-9 },
-        { "2.3nF", 2.3e-9 },
-        { "99.9pFaraD", 99.9e-12 },
-        { "10V", 10 }
-    };
-
-    const double EPSILON = 1e-9;
-
-    for (size_t i=0; i<WXSIZEOF(test); i++)
-    {
-        double temp;
-
-        svString teststr(test[i].testString);
-
-        wxASSERT(teststr.getValue(&temp));
-        wxASSERT(fabs(temp - test[i].value) < EPSILON);
-    }
-#endif
-
     // create the main application window
     SpiceViewerFrame *frame = new SpiceViewerFrame("Netlist viewer");
 
@@ -246,12 +244,36 @@ int SpiceViewerApp::OnExit()
 }
 
 // ----------------------------------------------------------------------------
+// PasteNetlistDialog
+// ----------------------------------------------------------------------------
+
+PasteNetlistDialog::PasteNetlistDialog(wxWindow* parent)
+    : wxDialog(parent, wxID_ANY, "Paste SPICE netlist", wxDefaultPosition, wxDefaultSize,
+               wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER)
+{
+    m_text = new wxTextCtrl(this, wxID_ANY, "", wxDefaultPosition, wxSize(600, 400),
+                            wxTE_MULTILINE|wxTE_DONTWRAP);
+    m_text->SetFont(wxFont(wxFontInfo(GetFont().GetPointSize()).Family(wxFONTFAMILY_TELETYPE)));
+
+    wxBoxSizer* sizer = new wxBoxSizer(wxVERTICAL);
+    sizer->Add(new wxStaticText(this, wxID_ANY, 
+                                "Paste a SPICE netlist containing a .SUBCKT ... .ENDS block:"),
+               wxSizerFlags().Border());
+    sizer->Add(m_text, wxSizerFlags(1).Expand().Border(wxLEFT|wxRIGHT));
+    sizer->Add(CreateButtonSizer(wxOK|wxCANCEL), wxSizerFlags().Expand().Border());
+    SetSizerAndFit(sizer);
+
+    m_text->SetFocus();
+}
+
+// ----------------------------------------------------------------------------
 // SpiceViewerFrame - main frame
 // ----------------------------------------------------------------------------
 
 wxBEGIN_EVENT_TABLE(SpiceViewerFrame, wxFrame)
     EVT_MENU(SpiceViewer_ShowGrid,    SpiceViewerFrame::OnShowGrid)
     EVT_MENU(SpiceViewer_OpenNetlist, SpiceViewerFrame::OnOpenNetlist)
+    EVT_MENU(SpiceViewer_PasteNetlist, SpiceViewerFrame::OnPasteNetlist)
     EVT_MENU(SpiceViewer_OpenNVS,     SpiceViewerFrame::OnOpenNVS)
     EVT_MENU(SpiceViewer_Export,      SpiceViewerFrame::OnExportNVS)
     EVT_MENU(SpiceViewer_Quit,        SpiceViewerFrame::OnQuit)
@@ -272,6 +294,8 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     fileMenu->AppendCheckItem(SpiceViewer_ShowGrid, "&Show grid", 
                               "Should the grid for the devices be shown?")->Check();
     fileMenu->Append(SpiceViewer_OpenNetlist, "&Open SPICE netlist...", "Open a SPICE netlist to view");
+    fileMenu->Append(SpiceViewer_PasteNetlist, "&Paste SPICE netlist...\tCtrl-Shift-V", 
+                     "Paste the text of a SPICE netlist to view");
     fileMenu->Append(SpiceViewer_OpenNVS, "Open NVS...", "Open a schematic in the native NetlistViewer format (NVS)");
     fileMenu->AppendSeparator();
     fileMenu->Append(SpiceViewer_Export, "Export to NVS...", "Export the schematic to a native NetlistViewer format (NVS)");
@@ -327,16 +351,40 @@ void SpiceViewerFrame::OnOpenNetlist(wxCommandEvent& WXUNUSED(event))
         return;
     }
 
+    ShowParsedNetlist(subcktArray);
+}
+
+void SpiceViewerFrame::OnPasteNetlist(wxCommandEvent& WXUNUSED(event))
+{
+    PasteNetlistDialog dlg(this);
+
+    // in case of errors show the dialog again, so that the user can fix the text
+    while (dlg.ShowModal() == wxID_OK)
+    {
+        svParserSPICE parser;
+        svCircuitArray subcktArray; 
+        if (!parser.parse(subcktArray, dlg.GetNetlist()))
+            wxLogError("Error while parsing the pasted netlist");
+        else if (ShowParsedNetlist(subcktArray))
+            return;
+
+        // show the errors now rather than on top of the reopened dialog
+        wxLog::FlushActive();
+    }
+}
+
+bool SpiceViewerFrame::ShowParsedNetlist(svCircuitArray& subcktArray)
+{
     if (subcktArray.size() == 0)
     {
-        wxLogError("The nelist file '%s' didn't contain any subcircuit", openFileDialog.GetPath());
-        return;
+        wxLogError("The netlist didn't contain any subcircuit (.SUBCKT ... .ENDS block)");
+        return false;
     }
 
     if (subcktArray.size() > 1)
     {
         wxLogError("Sorry: multi-subcircuits not supported yet...");
-        return;
+        return false;
     }
 
     subcktArray[0].placeDevices(SVPA_PLACE_NON_OVERLAPPED);
@@ -344,6 +392,7 @@ void SpiceViewerFrame::OnOpenNetlist(wxCommandEvent& WXUNUSED(event))
     SetTitle(wxString::Format("Netlist Viewer [%s]", subcktArray[0].getName()));
 
     Refresh();
+    return true;
 }
 
 void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
@@ -372,7 +421,7 @@ void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
             SetTitle(wxString::Format("Netlist Viewer [%s]", ckt.getName()));
             Refresh();
         } 
-        catch (const boost::archive::archive_exception& e)
+        catch (const std::exception& e)
         {
             wxLogError("Error while importing the NVS file: %s", e.what());
         }
@@ -536,6 +585,14 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
     if (!m_pDraggedDev)
         return;
 
+    if (!event.LeftIsDown())
+    {
+        // we missed the button release event, e.g. because a dialog was opened
+        m_pDraggedDev = NULL;
+        Refresh();
+        return;
+    }
+
     wxClientDC dc(this);
     DoPrepareDC(dc);
     wxPoint click(event.GetLogicalPosition(dc));
@@ -551,12 +608,21 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
         // get the position of the closest grid point
         wxPoint newGridPt = m_pDraggedDev->getGridPosition() + wxPoint(wxRound(dx),wxRound(dy));
 
-        // update&refresh
-        m_pDraggedDev->setGridPosition(newGridPt);
-        m_ckt.updateBoundingBox();
-        UpdateVirtualSize();
-        Refresh();
+        MoveDraggedDevice(newGridPt);
     }
+}
+
+void SpiceViewerCanvas::MoveDraggedDevice(const wxPoint& gridPt)
+{
+    // NOTE: the canvas cannot be scrolled to negative coordinates
+    m_pDraggedDev->setGridPosition(
+        wxPoint(wxMax(gridPt.x, 1 - m_pDraggedDev->getLeftmostGridNodePosition()),
+                wxMax(gridPt.y, 1 - m_pDraggedDev->getTopmostGridNodePosition())));
+
+    // update&refresh
+    m_ckt.updateBoundingBox();
+    UpdateVirtualSize();
+    Refresh();
 }
 
 void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
@@ -570,7 +636,7 @@ void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
     {
         // rotate the device being dragged
         m_pDraggedDev->rotateClockwise();
-        Refresh();
+        MoveDraggedDevice(m_pDraggedDev->getGridPosition());
     }
 }
 
