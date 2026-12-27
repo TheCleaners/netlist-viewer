@@ -570,32 +570,14 @@ static bool placementRectsOverlap(const svPlacementRect& a,
            a.top <= b.bottom && a.bottom >= b.top;
 }
 
-//! Returns the area (in grid units) used by the text of the given device;
-//! see svBaseDevice::drawWithDesc().
-static wxRect2DDouble getTextRect(const svBaseDevice* dev)
-{
-    // the real size depends on the font: this is an approximation
-    const double height = 1;
-    const double width = 0.19 * std::max(dev->getReference().size(), dev->getDescription().size());
-
-    const wxPoint pos = dev->getGridPosition();
-    const double left = pos.x + dev->getLeftmostGridNodePosition(),
-                 right = pos.x + dev->getRightmostGridNodePosition(),
-                 top = pos.y + dev->getTopmostGridNodePosition(),
-                 bottom = pos.y + dev->getBottommostGridNodePosition();
-    if (bottom - top >= right - left)
-        return wxRect2DDouble(right + 0.3, (top+bottom-height)/2, width, height);
-    return wxRect2DDouble((left+right-width)/2, top - 0.3 - height, width, height);
-}
-
 //! Returns true if the text of the first device is over the second device or over its text.
 static bool textConflicts(const svBaseDevice* a, const svBaseDevice* b)
 {
     if (a->getSPICEid() == 0)
         return false;
 
-    const wxRect2DDouble text = getTextRect(a);
-    if (b->getSPICEid() != 0 && text.Intersects(getTextRect(b)))
+    const wxRect2DDouble text = a->getTextRect();
+    if (b->getSPICEid() != 0 && text.Intersects(b->getTextRect()))
         return true;
 
     const svPlacementRect rc = getPlacementRect(b);
@@ -864,17 +846,17 @@ static bool isFullyRouted(const svNetRouteArray& nets)
 const svNetRouteArray& svCircuit::getRoutes() const
 {
     std::vector<int> positions;
-    for (auto device : m_devices)
+    for (const auto* device : m_devices)
     {
-        positions.push_back(device->getGridPosition().x);
-        positions.push_back(device->getGridPosition().y);
-        positions.push_back(device->getRotation());
+        const wxPoint pos = device->getGridPosition();
+        positions.insert(positions.end(), { pos.x, pos.y, device->getRotation() });
     }
 
-    if (positions != m_routedPositions)
+    if (positions != m_routedPositions || (!m_bestRoutes && !m_fastRouting))
     {
-        m_routes = routeNets(m_devices);
-        m_routedPositions = positions;
+        m_bestRoutes = !m_fastRouting || m_routes.empty();
+        m_routes = m_bestRoutes ? routeNets(m_devices) : updateRoutes(m_devices, m_routes);
+        m_routedPositions = std::move(positions);
     }
     return m_routes;
 }
@@ -1731,6 +1713,9 @@ void svCircuit::release()
     m_name.clear();
     m_nodes.clear();
     m_bb = wxRect(0, 0, 0, 0);
+    m_routes.clear();
+    m_routedPositions.clear();
+    m_bestRoutes = m_fastRouting = false;
 }
 
 int svCircuit::hitTest(const wxPoint& gridPt, unsigned int gridSize, unsigned int tolerance) const

@@ -44,6 +44,8 @@ struct svWireTerminal
     wxPoint pos;            //!< The position of the pin.
     wxPoint direction;      //!< The direction in which the wire should leave the pin.
     bool externalPin;       //!< Does this terminal belong to an external pin?
+
+    bool operator==(const svWireTerminal&) const = default;
 };
 
 //! The wires connecting all the terminals of a node.
@@ -67,5 +69,9 @@ bool isPowerNode(const svNode& node);
 
 //! Computes the wires for all nodes except the ground and the power supplies.
 svNetRouteArray routeNets(const svBaseDeviceArray& devices);
+
+//! Like routeNets() but much faster: keeps the previous wires which are still valid after
+//! that some devices were moved.
+svNetRouteArray updateRoutes(const svBaseDeviceArray& devices, const svNetRouteArray& previous);
 
 #endif      // _ROUTER_H_

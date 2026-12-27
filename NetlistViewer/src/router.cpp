@@ -14,9 +14,14 @@
 #include <wx/wx.h>
 
 #include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <queue>
+#include <ranges>
 
 #include "router.h"
 #include "devices.h"
@@ -24,43 +29,48 @@
 namespace
 {
 
-const wxPoint DIRECTIONS[4] = { wxPoint(1,0), wxPoint(0,1), wxPoint(-1,0), wxPoint(0,-1) };
-const int NO_DIRECTION = 4;
+const std::array DIRECTIONS = { wxPoint(1,0), wxPoint(0,1), wxPoint(-1,0), wxPoint(0,-1) };
+constexpr int NO_DIRECTION = 4;
 
 // the special owners of points and edges; values >= 0 are the indexes of the nets
-const int FREE = -1;
-const int BLOCKED = -2;
+constexpr int FREE = -1;
+constexpr int BLOCKED = -2;
 
 // the cost of the wires
-const int COST_STEP = 10;
-const int COST_BEND = 25;
-const int COST_CROSSING = 30;
-const int COST_WRONG_EXIT = 15;     // the wire does not leave a pin in its natural direction
-const int COST_NEAR_PIN = 20;       // the wire passes in front of a pin of another net
-const int COST_NEAR_TEXT = 25;      // the wire passes over the description of a device
+constexpr int COST_STEP = 10;
+constexpr int COST_BEND = 25;
+constexpr int COST_CROSSING = 30;
+constexpr int COST_WRONG_EXIT = 15;     // the wire does not leave a pin in its natural direction
+constexpr int COST_NEAR_PIN = 20;       // the wire passes in front of a pin of another net
+constexpr int COST_OVER_TEXT = 90;      // the wire passes over the description of a device
 
 // free space left around the devices for the wires, in grid units
-const int MARGIN = 8;
+constexpr int MARGIN = 8;
 
-const int MAX_ATTEMPTS = 12;
+constexpr int MAX_ATTEMPTS = 12;
+constexpr int MAX_ATTEMPTS_FAST = 2;
+constexpr int MAX_IMPROVEMENTS = 3;
 
 //! The Lee algorithm: nets are routed one at a time; the wires of a net are found with a
 //! shortest path search and then become obstacles for the following nets.
 class Router
 {
+    svNetRouteArray m_nets;
+
     wxPoint m_origin;
     int m_width, m_height;
 
     // the fixed obstacles; there are two edges for each point: the right one and the bottom one
     std::vector<int> m_pointOwner;
     std::vector<int> m_pointCost;
+    std::vector<int> m_edgeCost;
     std::vector<bool> m_edgeBlocked;
 
     //! The net whose wire uses each edge.
     std::vector<int> m_wires;
 
-    //! The natural directions of the wires for the terminals.
-    std::map<int, int> m_exits;
+    //! The natural directions of the wires for the terminals; NO_DIRECTION for the other points.
+    std::vector<int> m_exits;
 
     bool contains(const wxPoint& pt) const
     {
@@ -86,27 +96,25 @@ class Router
         }
     }
 
+    int edge(const svGridEdge& e) const
+        { return edge(index(e.first), e.first.y == e.second.y ? 0 : 1); }
+
     static int directionIndex(const wxPoint& dir)
-    {
-        for (int i=0; i<4; i++)
-            if (DIRECTIONS[i] == dir)
-                return i;
-        return NO_DIRECTION;
-    }
+        { return std::ranges::find(DIRECTIONS, dir) - DIRECTIONS.begin(); }
 
     //! Returns the net which owns the wire leaving the given point.
     int wireAt(int pt, int dir) const
-        { return contains(point(pt) + DIRECTIONS[dir]) ? m_wires[edge(pt, dir)] : FREE; }
+    {
+        // NOTE: the edges which leave the grid either are never used or have a negative index
+        const int e = edge(pt, dir);
+        return e >= 0 ? m_wires[e] : FREE;
+    }
 
     bool hasOtherWires(int pt, int net) const
     {
-        for (int d=0; d<4; d++)
-        {
-            const int w = wireAt(pt, d);
-            if (w != FREE && w != net)
-                return true;
-        }
-        return false;
+        const auto isOther = [net](int wire) { return wire != FREE && wire != net; };
+        return isOther(wireAt(pt, 0)) || isOther(wireAt(pt, 1)) ||
+               isOther(wireAt(pt, 2)) || isOther(wireAt(pt, 3));
     }
 
     //! Returns true if a wire can go straight through the given point crossing at a right
@@ -117,6 +125,9 @@ class Router
         return side1 != FREE && side1 == side2 &&
                wireAt(pt, dir) == FREE && wireAt(pt, (dir+2)%4) == FREE;
     }
+
+    bool isAvailable(int pt, int net) const
+        { return m_pointOwner[pt] == FREE || m_pointOwner[pt] == net; }
 
     void blockEdge(const wxPoint& from, const wxPoint& to)
     {
@@ -133,27 +144,54 @@ class Router
             m_pointOwner[index(pt)] = BLOCKED;
     }
 
-    void addCost(const wxPoint& pt, int cost)
+    //! Makes the points in front of the pins of the given net more (or less) expensive.
+    void addPinCost(const svNetRoute& net, int cost)
     {
-        if (contains(pt))
-            m_pointCost[index(pt)] += cost;
+        for (const auto& t : net.terminals)
+            if (const wxPoint pt = t.pos + t.direction; contains(pt))
+                m_pointCost[index(pt)] += cost;
     }
 
     void addDevice(const svBaseDevice* dev);
+    void addText(wxRect2DDouble text);
     bool connectNearest(int net, std::set<int>& tree, std::set<int>& targets);
 
-public:
-    Router(const svBaseDeviceArray& devices, const svNetRouteArray& nets);
+    void setWires(int net, int owner)
+    {
+        for (const auto& e : m_nets[net].edges)
+            m_wires[edge(e)] = owner;
+    }
 
-    //! Routes all nets in the given order; returns the index of the first net for which
-    //! it's not possible to connect all terminals or wxNOT_FOUND.
-    int route(const std::vector<int>& order, svNetRouteArray& nets);
+    bool routeNet(int net);
+    int getCost(int net) const;
+    void improve();
+
+    //! Returns the indexes of the nets, starting from those with the shortest wires.
+    std::vector<int> getOrder() const;
+
+    static size_t countUnrouted(const svNetRouteArray& nets)
+    {
+        return std::transform_reduce(nets.begin(), nets.end(), size_t(0), std::plus<>(),
+                                     [](const svNetRoute& net) { return net.unrouted.size(); });
+    }
+
+    void routeAll(int maxAttempts);
+
+public:
+    Router(const svBaseDeviceArray& devices, svNetRouteArray nets);
+
+    //! Finds the best wires for all nets.
+    svNetRouteArray route();
+
+    //! Changes only the wires of the previous result which are not valid anymore.
+    svNetRouteArray update(const svNetRouteArray& previous);
 };
 
-Router::Router(const svBaseDeviceArray& devices, const svNetRouteArray& nets)
+Router::Router(const svBaseDeviceArray& devices, svNetRouteArray nets)
+    : m_nets(std::move(nets))
 {
     wxPoint tl(INT_MAX, INT_MAX), br(INT_MIN, INT_MIN);
-    for (auto device : devices)
+    for (const auto* device : devices)
         for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
             const wxPoint pt = device->getGridPosition() + device->getRelativeGridNodePosition(j);
@@ -166,20 +204,25 @@ Router::Router(const svBaseDeviceArray& devices, const svNetRouteArray& nets)
     m_width = br.x + MARGIN - m_origin.x + 1;
     m_height = br.y + MARGIN - m_origin.y + 1;
 
-    m_pointOwner.assign(m_width*m_height, FREE);
-    m_pointCost.assign(m_width*m_height, 0);
-    m_edgeBlocked.assign(2*m_width*m_height, false);
+    const size_t points = m_width*m_height;
+    m_pointOwner.assign(points, FREE);
+    m_pointCost.assign(points, 0);
+    m_exits.assign(points, NO_DIRECTION);
+    m_edgeCost.assign(2*points, 0);
+    m_edgeBlocked.assign(2*points, false);
+    m_wires.assign(2*points, FREE);
 
-    for (size_t i=0; i<nets.size(); i++)
-        for (size_t j=0; j<nets[i].terminals.size(); j++)
+    for (size_t i=0; i<m_nets.size(); i++)
+    {
+        for (const auto& t : m_nets[i].terminals)
         {
-            const svWireTerminal& t = nets[i].terminals[j];
             m_pointOwner[index(t.pos)] = i;
             m_exits[index(t.pos)] = directionIndex(t.direction);
-            addCost(t.pos + t.direction, COST_NEAR_PIN);
         }
+        addPinCost(m_nets[i], COST_NEAR_PIN);
+    }
 
-    for (auto device : devices)
+    for (const auto* device : devices)
         addDevice(device);
 }
 
@@ -192,20 +235,7 @@ void Router::addDevice(const svBaseDevice* dev)
     if (dev->getNodesCount() == 1)
         blockEdge(first, first - dev->getRelativeGridNodeDirection(0));
     else if (dev->getNodesCount() == 2)
-    {
-        const wxPoint second = pos + dev->getRelativeGridNodePosition(1u);
-        blockEdge(first, second);
-        if (first.x == second.x)        // the description is on the right
-        {
-            addCost(first + wxPoint(1,0), COST_NEAR_TEXT);
-            addCost(second + wxPoint(1,0), COST_NEAR_TEXT);
-        }
-        else                            // the description is above
-        {
-            addCost(first - wxPoint(0,1), COST_NEAR_TEXT);
-            addCost(second - wxPoint(0,1), COST_NEAR_TEXT);
-        }
-    }
+        blockEdge(first, pos + dev->getRelativeGridNodePosition(1u));
     else
     {
         const wxPoint gate = pos + dev->getRelativeGridNodePosition(1u);
@@ -215,8 +245,10 @@ void Router::addDevice(const svBaseDevice* dev)
         blockEdge(first, center);
         blockEdge(center, last);
         blockEdge(gate, center);
-        addCost(center + wxPoint(1,0), COST_NEAR_TEXT);
     }
+
+    if (dev->getSPICEid() != 0)
+        addText(dev->getTextRect());
 
     // the markers of ground and power supplies
     for (unsigned int i=0; i<dev->getNodesCount(); i++)
@@ -230,31 +262,48 @@ void Router::addDevice(const svBaseDevice* dev)
         }
 }
 
+//! Makes the edges which pass over the given text more expensive.
+void Router::addText(wxRect2DDouble text)
+{
+    text.Inset(0.1, 0.1);       // wires can touch the border
+    for (int y=std::floor(text.GetTop()); y<=text.GetBottom(); y++)
+        for (int x=std::floor(text.GetLeft()); x<=text.GetRight(); x++)
+        {
+            const wxPoint pt(x, y);
+            if (!contains(pt))
+                continue;
+            if (y >= text.GetTop() && contains(pt + DIRECTIONS[0]) && x+1 >= text.GetLeft())
+                m_edgeCost[edge(index(pt), 0)] += COST_OVER_TEXT;
+            if (x >= text.GetLeft() && contains(pt + DIRECTIONS[1]) && y+1 >= text.GetTop())
+                m_edgeCost[edge(index(pt), 1)] += COST_OVER_TEXT;
+        }
+}
+
 //! Finds the shortest path from any point of the given tree to any of the given targets,
 //! then moves the target found (and the points of the path) in the tree.
 bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets)
 {
     // a state is composed by a point and by the direction used to reach it
     using QueueItem = std::pair<int, int>;      // cost, state
-    std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem> > queue;
+    std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> queue;
     std::vector<int> cost(m_width*m_height*5, INT_MAX);
     std::vector<int> parent(cost.size(), wxNOT_FOUND);
 
-    for (int i : tree)
-        if (!hasOtherWires(i, net))       // a junction over a crossing would connect the two nets
+    for (int pt : tree)
+        if (!hasOtherWires(pt, net))       // a junction over a crossing would connect the two nets
         {
-            cost[i*5 + NO_DIRECTION] = 0;
-            queue.emplace(0, i*5 + NO_DIRECTION);
+            cost[pt*5 + NO_DIRECTION] = 0;
+            queue.emplace(0, pt*5 + NO_DIRECTION);
         }
 
     int found = wxNOT_FOUND;
     while (!queue.empty())
     {
-        const QueueItem item = queue.top();
+        const auto [currentCost, state] = queue.top();
         queue.pop();
 
-        const int state = item.second, pt = state/5, dir = state%5;
-        if (item.first > cost[state])
+        const int pt = state/5, dir = state%5;
+        if (currentCost > cost[state])
             continue;       // a better path to this state was already found
         if (targets.contains(pt))
         {
@@ -263,23 +312,21 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
         }
 
         const bool crossing = hasOtherWires(pt, net);
-        const auto exit = m_exits.find(pt);
+        const wxPoint currentPt = point(pt);
         for (int d=0; d<4; d++)
         {
             if (dir != NO_DIRECTION && (d == (dir+2)%4 || (crossing && d != dir)))
                 continue;
 
-            const wxPoint nextPt = point(pt) + DIRECTIONS[d];
+            const wxPoint nextPt = currentPt + DIRECTIONS[d];
             if (!contains(nextPt))
                 continue;
 
             const int next = index(nextPt), e = edge(pt, d);
-            if (m_edgeBlocked[e] || m_wires[e] != FREE)
-                continue;
-            if (m_pointOwner[next] != FREE && m_pointOwner[next] != net)
+            if (m_edgeBlocked[e] || m_wires[e] != FREE || !isAvailable(next, net))
                 continue;
 
-            int c = item.first + COST_STEP;
+            int c = currentCost + COST_STEP + m_edgeCost[e];
             if (hasOtherWires(next, net))
             {
                 if (!canCross(next, d))
@@ -288,17 +335,12 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
             }
             if (dir != NO_DIRECTION && d != dir)
                 c += COST_BEND;
-            if (exit != m_exits.end() && exit->second != d)
+            if (m_exits[pt] != NO_DIRECTION && m_exits[pt] != d)
                 c += COST_WRONG_EXIT;
-
-            const auto nextExit = m_exits.find(next);
-            if (nextExit != m_exits.end() && m_pointOwner[next] == net)
-            {
-                if (nextExit->second != (d+2)%4)
-                    c += COST_WRONG_EXIT;
-            }
-            else
+            if (m_exits[next] == NO_DIRECTION)
                 c += m_pointCost[next];
+            else if (m_exits[next] != (d+2)%4)
+                c += COST_WRONG_EXIT;
 
             const int nextState = next*5 + d;
             if (c < cost[nextState])
@@ -318,139 +360,242 @@ bool Router::connectNearest(int net, std::set<int>& tree, std::set<int>& targets
     {
         tree.insert(s/5);
         if (parent[s] != wxNOT_FOUND)
-            m_wires[edge(parent[s]/5, s%5)] = net;
+        {
+            const int e = edge(parent[s]/5, s%5);
+            m_wires[e] = net;
+            m_nets[net].edges.emplace(point(e/2), point(e/2) + DIRECTIONS[e%2]);
+        }
     }
     return true;
 }
 
-int Router::route(const std::vector<int>& order, svNetRouteArray& nets)
+//! Replaces the wires of the given net; returns false if it's not possible to connect all terminals.
+bool Router::routeNet(int idx)
 {
-    int failed = wxNOT_FOUND;
-    m_wires.assign(m_edgeBlocked.size(), FREE);
-    for (int i : order)
+    setWires(idx, FREE);
+    svNetRoute& net = m_nets[idx];
+    net.edges.clear();
+    net.unrouted.clear();
+
+    std::set<int> targets;
+    for (const auto& terminal : net.terminals)
+        targets.insert(index(terminal.pos));
+
+    const wxPoint start = net.terminals.front().pos;
+    std::set<int> tree = { index(start) };
+    targets.erase(index(start));
+
+    // passing in front of a pin is a problem only for the other nets
+    addPinCost(net, -COST_NEAR_PIN);
+    while (!targets.empty())
+        if (!connectNearest(idx, tree, targets))
+        {
+            // continue from this terminal, so that at least the others get connected
+            const int isolated = *targets.begin();
+            net.unrouted.emplace_back(start, point(isolated));
+            tree.insert(isolated);
+            targets.erase(isolated);
+        }
+    addPinCost(net, COST_NEAR_PIN);
+
+    return net.unrouted.empty();
+}
+
+//! Returns the cost of the current wires of the given net.
+int Router::getCost(int idx) const
+{
+    int cost = 0;
+    std::set<int> points;
+    for (const auto& e : m_nets[idx].edges)
     {
-        svNetRoute& net = nets[i];
-        net.edges.clear();
-        net.unrouted.clear();
+        cost += COST_STEP + m_edgeCost[edge(e)];
+        points.insert(index(e.first));
+        points.insert(index(e.second));
+    }
 
-        std::set<int> tree, targets;
-        for (auto& terminal : net.terminals)
-            targets.insert(index(terminal.pos));
+    for (int pt : points)
+    {
+        std::array<bool, 4> used;
+        for (int d=0; d<4; d++)
+            used[d] = wireAt(pt, d) == idx;
 
-        const wxPoint start = net.terminals[0].pos;
-        tree.insert(index(start));
-        targets.erase(index(start));
+        if (hasOtherWires(pt, idx))
+            cost += COST_CROSSING;
+        if ((used[0] || used[2]) && (used[1] || used[3]))
+            cost += COST_BEND;
+        if (m_exits[pt] == NO_DIRECTION)
+            cost += m_pointCost[pt];
+        else if (!used[m_exits[pt]])
+            cost += COST_WRONG_EXIT;
+    }
 
-        // passing in front of a pin is a problem only for the other nets
-        for (auto& terminal : net.terminals)
-            addCost(terminal.pos + terminal.direction, -COST_NEAR_PIN);
+    // see routeNet()
+    for (const auto& t : m_nets[idx].terminals)
+        if (const wxPoint pt = t.pos + t.direction;
+            contains(pt) && points.contains(index(pt)) && m_exits[index(pt)] == NO_DIRECTION)
+            cost -= COST_NEAR_PIN;
+    return cost;
+}
 
-        while (!targets.empty())
-            if (!connectNearest(i, tree, targets))
+std::vector<int> Router::getOrder() const
+{
+    std::vector<int> order(m_nets.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::stable_sort(order, {}, [this](int i) {
+        const auto& terminals = m_nets[i].terminals;
+        const auto [left, right] = std::ranges::minmax(terminals | std::views::transform([](const auto& t) { return t.pos.x; }));
+        const auto [top, bottom] = std::ranges::minmax(terminals | std::views::transform([](const auto& t) { return t.pos.y; }));
+        return right - left + bottom - top;
+    });
+    return order;
+}
+
+void Router::routeAll(int maxAttempts)
+{
+    // when a net cannot be routed because of the wires of the others, start again from it
+    std::vector<int> order = getOrder();
+    std::set<int> impossible;       // nets which cannot be routed even without any other wire
+    svNetRouteArray best;
+    for (int attempt=0; attempt<maxAttempts; attempt++)
+    {
+        std::ranges::fill(m_wires, FREE);
+        for (auto& net : m_nets)
+            net.edges.clear();
+
+        int failed = wxNOT_FOUND;
+        for (int net : order)
+            if (!routeNet(net))
             {
-                if (failed == wxNOT_FOUND)
-                    failed = i;
-
-                // continue from this terminal, so that at least the others get connected
-                const int isolated = *targets.begin();
-                net.unrouted.emplace_back(start, point(isolated));
-                tree.insert(isolated);
-                targets.erase(isolated);
+                if (net == order.front())
+                    impossible.insert(net);
+                if (failed == wxNOT_FOUND && !impossible.contains(net))
+                    failed = net;
             }
 
-        for (auto& terminal : net.terminals)
-            addCost(terminal.pos + terminal.direction, COST_NEAR_PIN);
+        if (best.empty() || countUnrouted(m_nets) < countUnrouted(best))
+            best = m_nets;
+        if (failed == wxNOT_FOUND)
+            break;
+
+        const auto it = std::ranges::find(order, failed);
+        std::rotate(order.begin(), it, it+1);
     }
 
-    for (size_t e=0; e<m_wires.size(); e++)
-        if (m_wires[e] != FREE)
-        {
-            const wxPoint pt = point(e/2);
-            nets[m_wires[e]].edges.insert(svGridEdge(pt, pt + DIRECTIONS[e%2]));
-        }
-
-    return failed;
+    m_nets = std::move(best);
+    std::ranges::fill(m_wires, FREE);
+    for (size_t i=0; i<m_nets.size(); i++)
+        setWires(i, i);
 }
 
-//! Functor used to route first the nets with the shortest wires.
-struct NetSizeLess
+//! Routes again each net, now that the wires of all the others are known.
+void Router::improve()
 {
-    const svNetRouteArray& nets;
-    NetSizeLess(const svNetRouteArray& n) : nets(n) {}
-
-    int size(int i) const
+    bool changed = true;
+    for (int i=0; i<MAX_IMPROVEMENTS && changed; i++)
     {
-        wxRect rc(nets[i].terminals[0].pos, wxSize(1,1));
-        for (size_t j=1; j<nets[i].terminals.size(); j++)
-            rc.Union(wxRect(nets[i].terminals[j].pos, wxSize(1,1)));
-        return rc.width + rc.height;
+        changed = false;
+        for (int net : getOrder())
+        {
+            const svNetRoute old = m_nets[net];
+            const int oldCost = getCost(net);
+
+            routeNet(net);
+            const size_t unrouted = m_nets[net].unrouted.size();
+            if (unrouted < old.unrouted.size() ||
+                (unrouted == old.unrouted.size() && getCost(net) < oldCost))
+                changed = true;
+            else
+            {
+                setWires(net, FREE);
+                m_nets[net] = old;
+                setWires(net, net);
+            }
+        }
+    }
+}
+
+svNetRouteArray Router::route()
+{
+    routeAll(MAX_ATTEMPTS);
+    improve();
+    return std::move(m_nets);
+}
+
+svNetRouteArray Router::update(const svNetRouteArray& previous)
+{
+    std::map<svNode, const svNetRoute*> byNode;
+    for (const auto& net : previous)
+        byNode[net.node] = &net;
+
+    std::vector<int> toRoute;
+    for (int i : getOrder())
+    {
+        const auto it = byNode.find(m_nets[i].node);
+        const auto isValid = [&](const svGridEdge& e) {
+            return contains(e.first) && contains(e.second) && !m_edgeBlocked[edge(e)] &&
+                   isAvailable(index(e.first), i) && isAvailable(index(e.second), i);
+        };
+
+        if (it != byNode.end() && it->second->terminals == m_nets[i].terminals &&
+            it->second->unrouted.empty() && std::ranges::all_of(it->second->edges, isValid))
+        {
+            m_nets[i].edges = it->second->edges;
+            setWires(i, i);
+        }
+        else
+            toRoute.push_back(i);
     }
 
-    bool operator()(int a, int b) const
-        { return size(a) < size(b); }
-};
-
-size_t countUnrouted(const svNetRouteArray& nets)
-{
-    size_t ret = 0;
-    for (const auto& net : nets)
-        ret += net.unrouted.size();
-    return ret;
+    bool ok = true;
+    for (int i : toRoute)
+        ok = routeNet(i) && ok;
+    if (!ok)
+        routeAll(MAX_ATTEMPTS_FAST);
+    return std::move(m_nets);
 }
 
-} // namespace
-
-bool isPowerNode(const svNode& node)
-{
-    const wxString name = wxString(node).Upper();
-    return name.StartsWith("VCC") || name.StartsWith("VDD") ||
-           name == "VSS" || name == "VEE" || name == "VBAT" || name == "VREF" ||
-           name == "POWER" || name == "+V" || name == "-V";
-}
-
-svNetRouteArray routeNets(const svBaseDeviceArray& devices)
+//! Returns the nets to route, without any wire.
+svNetRouteArray getNets(const svBaseDeviceArray& devices)
 {
     std::map<svNode, svNetRoute> byNode;
-    for (auto device : devices)
+    for (const auto* device : devices)
         for (unsigned int j=0; j<device->getNodesCount(); j++)
         {
             const svNode& node = device->getNode(j);
             if (node == svGroundNode || isPowerNode(node))
                 continue;
 
-            svWireTerminal t;
-            t.pos = device->getGridPosition() + device->getRelativeGridNodePosition(j);
-            t.direction = device->getRelativeGridNodeDirection(j);
-            t.externalPin = device->getSPICEid() == 0;
             byNode[node].node = node;
-            byNode[node].terminals.push_back(t);
+            byNode[node].terminals.push_back({
+                .pos = device->getGridPosition() + device->getRelativeGridNodePosition(j),
+                .direction = device->getRelativeGridNodeDirection(j),
+                .externalPin = device->getSPICEid() == 0
+            });
         }
 
     svNetRouteArray nets;
-    std::vector<int> order;
-    for (const auto& [node, net] : byNode)
-    {
-        order.push_back(nets.size());
-        nets.push_back(net);
-    }
-    if (nets.empty())
-        return nets;
+    for (auto& [node, net] : byNode)
+        nets.push_back(std::move(net));
+    return nets;
+}
 
-    std::ranges::stable_sort(order, NetSizeLess(nets));
+} // namespace
 
-    // when a net cannot be routed because of the wires of the others, start again from it
-    Router router(devices, nets);
-    svNetRouteArray best;
-    for (int attempt=0; attempt<MAX_ATTEMPTS; attempt++)
-    {
-        const int failed = router.route(order, nets);
-        if (best.empty() || countUnrouted(nets) < countUnrouted(best))
-            best = nets;
-        if (failed == wxNOT_FOUND || order[0] == failed)
-            break;
+bool isPowerNode(const svNode& node)
+{
+    static const std::set<wxString> names = { "VSS", "VEE", "VBAT", "VREF", "POWER", "+V", "-V" };
+    const wxString name = wxString(node).Upper();
+    return name.StartsWith("VCC") || name.StartsWith("VDD") || names.contains(name);
+}
 
-        order.erase(std::ranges::find(order, failed));
-        order.insert(order.begin(), failed);
-    }
-    return best;
+svNetRouteArray routeNets(const svBaseDeviceArray& devices)
+{
+    svNetRouteArray nets = getNets(devices);
+    return nets.empty() ? nets : Router(devices, std::move(nets)).route();
+}
+
+svNetRouteArray updateRoutes(const svBaseDeviceArray& devices, const svNetRouteArray& previous)
+{
+    svNetRouteArray nets = getNets(devices);
+    return nets.empty() ? nets : Router(devices, std::move(nets)).update(previous);
 }

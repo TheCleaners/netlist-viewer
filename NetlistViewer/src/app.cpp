@@ -35,9 +35,10 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
-#include <algorithm>
+#include <memory>
 
 // ----------------------------------------------------------------------------
 // constants
@@ -429,6 +430,7 @@ private:        // misc vars
     //! Moves the dragged device to the given grid position or to the closest one
     //! which keeps it inside the visible area.
     void MoveDraggedDevice(const wxPoint& gridPt);
+    void StopDragging();
 
 private:        // vars for dragging
     svBaseDevice* m_pDraggedDev;
@@ -883,13 +885,12 @@ void SpiceViewerCanvas::OnPaint(wxPaintEvent &WXUNUSED(event))
             dc.DrawLine(0, yy, sz.GetWidth(), yy);
     }
 
-    wxGraphicsContext *gc = wxGraphicsContext::Create(dc);
+    const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
     if (!gc)
         return;
 
     // draw the schematic currently loaded
-    m_ckt.draw(gc, m_gridSize, m_pDraggedDev ? m_idxDraggedDev : wxNOT_FOUND);
-    delete gc;
+    m_ckt.draw(gc.get(), m_gridSize, m_pDraggedDev ? m_idxDraggedDev : wxNOT_FOUND);
 }
 
 void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
@@ -908,6 +909,7 @@ void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
     // the device we're dragging:
     m_pDraggedDev = m_ckt.getDevices().at(idx);
     m_idxDraggedDev = idx;
+    m_ckt.setFastRouting(true);
 
     // the offset (in pixel) between the clicked point and the reference node of the dragged device
     m_ptDraggedDevOffset = m_pDraggedDev->getGridPosition()*m_gridSize - click;
@@ -923,8 +925,7 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
     if (!event.LeftIsDown())
     {
         // we missed the button release event, e.g. because a dialog was opened
-        m_pDraggedDev = nullptr;
-        Refresh();
+        StopDragging();
         return;
     }
 
@@ -960,13 +961,17 @@ void SpiceViewerCanvas::MoveDraggedDevice(const wxPoint& gridPt)
     Refresh();
 }
 
+void SpiceViewerCanvas::StopDragging()
+{
+    m_pDraggedDev = nullptr;
+    m_ckt.setFastRouting(false);
+    Refresh();
+}
+
 void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
 {
     if (event.LeftUp())
-    {
-        m_pDraggedDev = nullptr;
-        Refresh();
-    }
+        StopDragging();
     else if (event.RightUp() && m_pDraggedDev)
     {
         // rotate the device being dragged

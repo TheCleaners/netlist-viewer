@@ -187,6 +187,10 @@ class svCircuit
     mutable std::vector<svNetRoute> m_routes;
     mutable std::vector<int> m_routedPositions;
 
+    //! Are m_routes the best ones or just the result of a fast update?
+    mutable bool m_bestRoutes = false;
+    bool m_fastRouting = false;
+
     //! The ground symbol.
     static wxGraphicsPath s_pathGround;
 
@@ -278,6 +282,11 @@ public:     // misc functions
 
     //! Returns the wires which connect the devices in their current position.
     const std::vector<svNetRoute>& getRoutes() const;
+
+    //! Enables a faster but less accurate computation of the wires, to be used
+    //! while the user is moving the devices.
+    void setFastRouting(bool enable)
+        { m_fastRouting = enable; }
 
 public:     // drawing functions
 

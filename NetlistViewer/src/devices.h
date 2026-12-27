@@ -194,6 +194,22 @@ public:     // drawing functions
     //! and the pixel position 'y' is computed as: <tt>y = x*gridSpacing</tt>.
     virtual void draw(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const = 0;
 
+    //! Returns the area (in grid units) used by the text written by drawWithDesc().
+    wxRect2DDouble getTextRect() const
+        {
+            // the real size depends on the font: this is an approximation
+            const double height = 1;
+            const double width = 0.19 * std::max(getReference().size(), getDescription().size());
+
+            const double left = m_position.x + getLeftmostGridNodePosition(),
+                         right = m_position.x + getRightmostGridNodePosition(),
+                         top = m_position.y + getTopmostGridNodePosition(),
+                         bottom = m_position.y + getBottommostGridNodePosition();
+            if (bottom - top >= right - left)
+                return wxRect2DDouble(right + 0.3, (top+bottom-height)/2, width, height);
+            return wxRect2DDouble((left+right-width)/2, top - 0.3 - height, width, height);
+        }
+
     //! Draws this device annotating next to it also its value.
     //! Returns the area used by the text.
     wxRect2DDouble drawWithDesc(wxGraphicsContext* gc, unsigned int gridSpacing, const wxPen& pen) const

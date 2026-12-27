@@ -4,8 +4,11 @@
 */
 
 #include <wx/wx.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 #include <sstream>
 #include <map>
 
@@ -303,32 +306,94 @@ static void testLayout(const wxString& name, svCircuit& ckt)
     }
 }
 
+//! Returns the number of devices whose description has a wire over it.
+static size_t countCrossedLabels(const svCircuit& ckt)
+{
+    return std::ranges::count_if(ckt.getDevices(), [&](const svBaseDevice* device) {
+        if (device->getSPICEid() == 0)
+            return false;
+
+        wxRect2DDouble text = device->getTextRect();
+        text.Inset(0.1, 0.1);
+        return std::ranges::any_of(ckt.getRoutes(), [&](const svNetRoute& net) {
+            return std::ranges::any_of(net.edges, [&](const svGridEdge& e) {
+                return e.first.x <= text.GetRight() && e.second.x >= text.GetLeft() &&
+                       e.first.y <= text.GetBottom() && e.second.y >= text.GetTop();
+            });
+        });
+    });
+}
+
+//! Moves some devices like the user does with the mouse and checks the wires at every step.
+static void testDragging(const wxString& name, svCircuit& ckt)
+{
+    const svBaseDeviceArray& devices = ckt.getDevices();
+    for (size_t i=0; i<devices.size(); i+=5)
+    {
+        const wxPoint original = devices[i]->getGridPosition();
+        ckt.setFastRouting(true);
+        for (int step=0; step<6; step++)
+        {
+            if (step == 3)
+                devices[i]->rotateClockwise();
+            devices[i]->setGridPosition(devices[i]->getGridPosition() + wxPoint(1, step%2));
+
+            // some positions are never valid, e.g. when there's a pin over another one; besides,
+            // the fast algorithm can fail to connect a pin
+            const wxString error = checkLayout(ckt);
+            if (!error.empty() && !error.Contains("not fully routed") && checkLayout(svCircuit(ckt)).empty())
+            {
+                g_failures++;
+                printf("FAILED: dragging device %d of %s: %s\n", (int)i, (const char*)name.utf8_str(),
+                       (const char*)error.utf8_str());
+            }
+        }
+
+        // when the device is dropped the result must not depend on the previous wires
+        ckt.setFastRouting(false);
+        const svCircuit copy(ckt);
+        CHECK(std::ranges::equal(ckt.getRoutes(), copy.getRoutes(), {}, &svNetRoute::edges, &svNetRoute::edges));
+
+        // put it back, otherwise the circuit gets more and more tangled
+        devices[i]->setGridPosition(original);
+        devices[i]->rotateClockwise();
+        devices[i]->rotateClockwise();
+        devices[i]->rotateClockwise();
+    }
+}
+
 static void testRandomLayouts()
 {
     // simple generator, so that the circuits are the same on every platform
-    unsigned int seed = 1;
-    #define RANDOM(n) ((seed = seed*1103515245u + 12345u, (seed >> 16) % (n)))
+    auto random = [seed = 1u](size_t n) mutable {
+        seed = seed*1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
 
-    static const char* names[] = { "0", "0", "vcc", "vin", "vout" };
+    static constexpr std::array names = { "0", "0", "vcc", "vin", "vout" };
+    static constexpr std::string_view types = "RRRCCLDVIEQQMJ";
     for (int i=0; i<150; i++)
     {
-        const int devices = 1 + RANDOM(25), nodes = 2 + RANDOM(devices + 1);
-        wxString body;
-        for (int j=0; j<devices; j++)
+        const size_t devices = 1 + random(25), nodes = 2 + random(devices + 1);
+        std::string body;
+        for (size_t j=0; j<devices; j++)
         {
-            const char type = "RRRCCLDVIEQQMJ"[RANDOM(14)];
-            body += wxString::Format("%c%d", type, j);
-            for (int k=0; k<(strchr("QMJ", type) ? 3 : 2); k++)
+            const char type = types[random(types.size())];
+            body += type + std::to_string(j);
+            for (int k=0; k<(std::string_view("QMJ").contains(type) ? 3 : 2); k++)
             {
-                const int node = RANDOM(nodes + WXSIZEOF(names));
-                body += node < (int)WXSIZEOF(names) ? wxString(" ") + names[node] : wxString::Format(" n%d", node);
+                const size_t node = random(nodes + names.size());
+                body += node < names.size() ? std::string(" ") + names[node] : " n" + std::to_string(node);
             }
             body += "\n";
         }
 
         svCircuit ckt;
         CHECK(parse(body, ckt));
-        testLayout(wxString::Format("random circuit %d", i), ckt);
+        const wxString name = wxString::Format("random circuit %d", i);
+        testLayout(name, ckt);
+        if (i%10 == 0)
+            testDragging(name, ckt);
     }
 }
 
@@ -388,32 +453,39 @@ static void testNVS()
 static void testFiles(const wxString& root)
 {
     // NOTE: 0 means that the number of devices is not verified
-    static const struct { const char* file; size_t devices; } files[] =
+    struct TestFile { const char* file; size_t devices; size_t maxCrossedLabels; };
+    static constexpr std::array files =
     {
-        { "tests/test_misc1.cir", 7 },
-        { "tests/test_passives.cir", 4 },
-        { "tests/test_sources.cir", 4 },
-        { "tests/test_transistors.cir", 5 },
-        { "examples/AD8099.ckt", 44 },
-        { "examples/THS4031.ckt", 49 },
-        { "tests/layout/bridge-rectifier.cir", 0 },
-        { "tests/layout/common-emitter.cir", 0 },
-        { "tests/layout/differential-pair.cir", 0 },
-        { "tests/layout/vcvs-feedback.cir", 0 }
+        TestFile{ "tests/test_misc1.cir", 7, 0 },
+        TestFile{ "tests/test_passives.cir", 4, 0 },
+        TestFile{ "tests/test_sources.cir", 4, 0 },
+        TestFile{ "tests/test_transistors.cir", 5, 0 },
+        TestFile{ "examples/AD8099.ckt", 44, 3 },
+        TestFile{ "examples/THS4031.ckt", 49, 4 },
+        TestFile{ "tests/layout/bridge-rectifier.cir", 0, 0 },
+        TestFile{ "tests/layout/common-emitter.cir", 0, 0 },
+        TestFile{ "tests/layout/differential-pair.cir", 0, 0 },
+        TestFile{ "tests/layout/vcvs-feedback.cir", 0, 1 }
     };
-    for (auto file : files)
+    for (const auto& [file, devices, maxCrossedLabels] : files)
     {
         svCircuitArray arr;
-        const bool ok = svParserSPICE().load(arr, (root + "/" + file.file).ToStdString());
-        if (!ok || arr.size() != 1 ||
-            (file.devices > 0 && arr[0].getDevices().size() != file.devices))
+        const bool ok = svParserSPICE().load(arr, (root + "/" + file).ToStdString());
+        if (!ok || arr.size() != 1 || (devices > 0 && arr[0].getDevices().size() != devices))
         {
             g_failures++;
-            printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", file.file, ok,
+            printf("FAILED: %s: ok=%d, subcircuits=%d, devices=%d\n", file, ok,
                    (int)arr.size(), arr.empty() ? 0 : (int)arr[0].getDevices().size());
+            continue;
         }
-        else
-            testLayout(file.file, arr[0]);
+
+        testLayout(file, arr[0]);
+        if (const size_t crossed = countCrossedLabels(arr[0]); crossed > maxCrossedLabels)
+        {
+            g_failures++;
+            printf("FAILED: %s: there are wires over %d labels\n", file, (int)crossed);
+        }
+        testDragging(file, arr[0]);
     }
 }
 
