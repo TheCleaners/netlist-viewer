@@ -5,6 +5,8 @@
 Netlist Viewer is a tool capable of loading SPICE netlists and convert them in a schematic (i.e. graphical) format.
 The graphical representations helps to understand the electrical/electronic circuit represented by the SPICE netlist, and save some tedious work.
 
+<a href="https://raw.githubusercontent.com/wiki/TheCleaners/netlist-viewer/img/scrot1.png"><img src="https://raw.githubusercontent.com/wiki/TheCleaners/netlist-viewer/img/scrot1.png" width="700" alt="The schematic of a voltage regulator, with the preferences window"></a>
+
 # Features
 
 * Open a SPICE netlist from a file or paste its text (`File -> Paste SPICE netlist...`).
