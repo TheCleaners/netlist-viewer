@@ -1,8 +1,8 @@
 # Building NetListViewer on Windows
 
 NetListViewer uses [vcpkg](https://vcpkg.io/en/getting-started) to install its 2 dependencies:
-1. wxWidgets >= 3.0.0
-1. Boost >= 1.58
+1. wxWidgets >= 3.4.0
+1. Boost >= 1.92
 
 Step by step procedure to get them installed:
 

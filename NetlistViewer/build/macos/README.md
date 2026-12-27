@@ -1,6 +1,6 @@
 # Building NetlistViewer on MacOS arm 
 
-Please install wxWidgets 3.0 and Boost >= 1.58 
+Please install wxWidgets >= 3.2 and Boost >= 1.83; a recent Xcode is needed for C++23. 
 
 ```
    $ brew install boost

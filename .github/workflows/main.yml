@@ -17,9 +17,9 @@ jobs:
 
     steps:
       # install deps
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: install debian-packaged dependencies
-        run: sudo apt install -y libwxgtk3.2-dev libboost-graph1.83.0 libboost-serialization1.83.0 libboost-all-dev
+        run: sudo apt install -y libwxgtk3.2-dev libboost-graph-dev libboost-serialization-dev
 
       # build
       - name: build netlist-viewer
@@ -41,7 +41,7 @@ jobs:
 
     steps:
       # install deps
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: install dependencies via brew
         run: |
           brew update
@@ -62,19 +62,19 @@ jobs:
   WindowsBuild:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
       
       # setup vcpkg & msbuild tools
       # NOTE: no packages/dependencies are installed at this time -- msbuild will use vcpkg to download&build dependencies
       #       specified in the vcpkg.json during the build step below. This happens because the VisualStudio solution has
       #       the 'VcpkgEnableManifest' property set to True
       - name: Setup a new (or from cache) vcpkg (and does not build any package)
-        uses: lukka/run-vcpkg@v11.5
+        uses: lukka/run-vcpkg@v11.7
         with:
-          # as suggested, we pin the version of "vcpkg" to a specific hash (23rd March 2025) to ensure reproducible builds
-          vcpkgGitCommitId: a76b33254af4092ff45f08ec5adcd9fd06468b43
+          # as suggested, we pin the version of "vcpkg" to a specific hash (27th December 2026) to ensure reproducible builds
+          vcpkgGitCommitId: d7d5eee2611cd25a114e65ac4d148738f206be81
       - name: Integrate vcpkg
         run: vcpkg integrate install
 
@@ -98,7 +98,7 @@ jobs:
     runs-on: windows-latest
     needs: WindowsBuild
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: NetlistViewer_Windows_x86_64
@@ -108,10 +108,10 @@ jobs:
       
       # Install Scoop
       # see https://scoop.sh/
-      - uses: MinoruSekine/setup-scoop@v4.0.2
+      - uses: MinoruSekine/setup-scoop@v5.0.1
         with:
           buckets: extras
-          apps: nsis@3.11
+          apps: nsis@3.13
 
       - name: Print NSIS version
         run: makensis -VERSION
