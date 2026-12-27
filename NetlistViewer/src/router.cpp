@@ -584,7 +584,8 @@ svNetRouteArray getNets(const svBaseDeviceArray& devices)
 
 bool isPowerNode(const svNode& node)
 {
-    static const std::set<wxString> names = { "VSS", "VEE", "VBAT", "VREF", "POWER", "+V", "-V" };
+    // NOTE: a reference like VREF is usually a signal, which must be shown with its wires
+    static const std::set<wxString> names = { "VSS", "VEE", "VBAT", "POWER", "+V", "-V" };
     const wxString name = wxString(node).Upper();
     return name.StartsWith("VCC") || name.StartsWith("VDD") || names.contains(name);
 }

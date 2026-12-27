@@ -1360,7 +1360,7 @@ const wxRect& svCircuit::placeDevices(svPlaceAlgorithm ag)
             // Give newly discovered nets the same orderly ground/rail branch
             // treatment before falling back to the catch-all row. This is
             // especially important for clamp/reference networks where a diode
-            // reaches VREF from a signal node discovered later in the chain.
+            // reaches a supply from a signal node discovered later in the chain.
             for (size_t i=0; i<m_devices.size(); i++)
             {
                 if (placed[i] || m_devices[i]->getNodesCount() != 2)

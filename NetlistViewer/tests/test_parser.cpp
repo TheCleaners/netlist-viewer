@@ -791,6 +791,22 @@ static void testFlatten()
             CHECK(!flat.getGroupArea(groups[i]).Intersects(flat.getGroupArea(groups[j])));
 }
 
+static void testPowerNodes()
+{
+    for (const char* name : { "vcc", "VCC1", "vdd", "VDDA", "vss", "vee", "vbat", "+v" })
+        CHECK(isPowerNode(name));
+    for (const char* name : { "vref", "VREF", "in", "out", "vin", "vcm" })
+        CHECK(!isPowerNode(name));
+
+    // a reference is connected by wires, a supply isn't
+    svCircuitArray arr;
+    CHECK(svParserSPICE().parse(arr, "t\nI1 0 vref 1m\nR1 vref 0 1k\nV1 vcc 0 5\nR2 vcc 0 1k\n.end"));
+    arr[0].placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    CHECK(checkLayout(arr[0]).empty() && checkLTspice(arr[0]).empty());
+    const auto& routes = arr[0].getRoutes();
+    CHECK(routes.size() == 1 && routes[0].node == "vref" && !routes[0].edges.empty());
+}
+
 static void testSettings()
 {
     for (const char* text : { "+", "-", "A", "Ctrl+,", "Ctrl+Shift+Alt+Home", "F12", "Ctrl++", "Space", "Alt+Left" })
@@ -955,6 +971,7 @@ int main(int argc, char** argv)
     testRandomLayouts();
     testNVS();
     testLTspice();
+    testPowerNodes();
     testSettings();
     testFlatten();
     testFiles(argv[1]);
