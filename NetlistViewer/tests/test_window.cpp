@@ -173,6 +173,7 @@ class WindowTest
     void testCircuits();
     void testView();
     void testDragging();
+    void testSelection();
     void testUndo();
     void testArrange();
     void testButtons();
@@ -274,6 +275,73 @@ void WindowTest::testDragging()
     m_frame->ShowCircuit(0);
     m_frame->ShowCircuit(1);
     CHECK(device(0)->getGridPosition() == pos + wxPoint(3, 0));
+}
+
+void WindowTest::testSelection()
+{
+    open();
+    m_frame->ShowCircuit(1);
+    const auto original = placements();
+    const wxPoint offset = m_canvas->m_offset;
+    const auto& selection = m_canvas->m_selection;
+    const wxSize size = m_canvas->GetClientSize();
+
+    // dragging an empty area draws a rectangle, without moving anything
+    const wxPoint corner(1, size.y - 2);
+    CHECK(m_canvas->HitTest(corner) == wxNOT_FOUND && m_canvas->HitTest(wxPoint(1, 1)) == wxNOT_FOUND);
+    mouse(wxEVT_LEFT_DOWN, corner, wxMOUSE_BTN_LEFT);
+    mouse(wxEVT_MOTION, wxPoint(size.x - 2, 1), wxMOUSE_BTN_LEFT);
+    processEvents();
+    CHECK(m_canvas->m_selecting && selection.size() == count());
+    mouse(wxEVT_MOTION, corner + wxPoint(2, -2), wxMOUSE_BTN_LEFT);
+    CHECK(selection.empty());
+    mouse(wxEVT_MOTION, wxPoint(size.x - 2, 1), wxMOUSE_BTN_LEFT);
+    mouse(wxEVT_LEFT_UP, wxPoint(size.x - 2, 1));
+    CHECK(!m_canvas->m_selecting && !m_canvas->HasCapture() && selection.size() == count());
+    CHECK(m_canvas->m_offset == offset && placements() == original && m_frame->m_moves.empty());
+
+    // CTRL changes the selection; a click selects only one device, or nothing
+    mouse(wxEVT_LEFT_DOWN, center(0), wxMOUSE_BTN_LEFT, wxMOD_CONTROL);
+    mouse(wxEVT_LEFT_UP, center(0));
+    CHECK(selection.size() == count() - 1 && !selection.contains(0));
+    drag(2, 0);
+    CHECK(selection == std::set<size_t>{ 2 });
+    mouse(wxEVT_LEFT_DOWN, center(0), wxMOUSE_BTN_LEFT, wxMOD_CONTROL);
+    mouse(wxEVT_LEFT_UP, center(0));
+    CHECK((selection == std::set<size_t>{ 0, 2 }));
+
+    // move and rotate both with a single change
+    drag(2, 3);
+    auto moved = placements();
+    for (size_t i=0; i<count(); i++)
+        CHECK(moved[i].pos == original[i].pos + wxPoint(selection.contains(i) ? 3 : 0, 0));
+    CHECK(m_frame->m_moves.size() == 1 && selection.size() == 2);
+    drag(2, 6, true);
+    moved = placements();
+    const wxPoint before = original[0].pos - original[2].pos, after = moved[0].pos - moved[2].pos;
+    CHECK(after == wxPoint(-before.y, before.x));
+    CHECK(moved[0].rotation == (original[0].rotation + 1) % 4 && moved[1] == original[1]);
+    undo();
+    undo();
+    CHECK(placements() == original && m_frame->m_movesDone == 0);
+
+    // nothing can go outside of the sheet, and the distances don't change
+    key('A', wxMOD_CONTROL);
+    CHECK(selection.size() == count());
+    drag(0, -40);
+    moved = placements();
+    for (size_t i=0; i<count(); i++)
+    {
+        CHECK(moved[i].pos - moved[0].pos == original[i].pos - original[0].pos);
+        CHECK(moved[i].pos.x + device(i)->getLeftmostGridNodePosition() >= 1);
+    }
+    undo();
+
+    key(WXK_ESCAPE);
+    CHECK(selection.empty());
+    key('A', wxMOD_CONTROL);
+    m_frame->ShowCircuit(0);
+    CHECK(selection.empty());
 }
 
 void WindowTest::testUndo()
@@ -446,6 +514,7 @@ void WindowTest::run()
     testCircuits();
     testView();
     testDragging();
+    testSelection();
     testUndo();
     testArrange();
     testButtons();

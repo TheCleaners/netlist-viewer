@@ -2079,7 +2079,7 @@ static bool isCrossedByWires(const wxRect2DDouble& text, const svNetRouteArray& 
     });
 }
 
-void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedDevice) const
+void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, const std::set<size_t>& selectedDevices) const
 {
     // the areas where the names of the nets cannot be written
     std::vector<wxRect2DDouble> obstacles;
@@ -2122,7 +2122,7 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
     gc->SetFont(getSchematicFont(gridSize), *wxBLACK);
     for (size_t i=0; i<m_devices.size(); i++)
     {
-        obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, std::cmp_equal(selectedDevice, i) ? selected : normal,
+        obstacles.push_back(m_devices[i]->drawWithDesc(gc, gridSize, selectedDevices.contains(i) ? selected : normal,
                                                        texts[i]));
 
         const wxRect body = m_devices[i]->getRealBoundingBox(gridSize);
@@ -2147,7 +2147,7 @@ void svCircuit::draw(wxGraphicsContext* gc, unsigned int gridSize, int selectedD
             terminal.externalPin = false;
 
             gc->SetTransform(gc->CreateMatrix());   // reset the transformation matrix
-            gc->SetPen(std::cmp_equal(selectedDevice, i) ? selected : normal);
+            gc->SetPen(selectedDevices.contains(i) ? selected : normal);
             if (node == svGroundNode)
             {
                 const wxPoint pt = (terminal.pos + terminal.direction)*gridSize;

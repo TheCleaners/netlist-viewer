@@ -39,7 +39,8 @@ constexpr std::array<svCommandInfo, SV_COMMAND_COUNT> COMMANDS =
     { "Preferences", "Preferences",             "Ctrl+," },
     { "Undo",        "Undo",                    "Ctrl+Z" },
     { "Redo",        "Redo",                    "Ctrl+Shift+Z" },
-    { "Arrange",     "Arrange automatically",   "Ctrl+L" }
+    { "Arrange",     "Arrange automatically",   "Ctrl+L" },
+    { "SelectAll",   "Select all",              "Ctrl+A" }
 }};
 
 constexpr std::array<std::pair<int, const char*>, 12> KEY_NAMES =
@@ -160,7 +161,6 @@ svSettings svSettings::load(const wxConfigBase& config)
 {
     svSettings ret;
     config.Read("View/InvertZoom", &ret.invertZoom);
-    config.Read("View/PanEmptyArea", &ret.panEmptyArea);
     config.Read("View/ShowGrid", &ret.showGrid);
     config.Read("View/Layout", &ret.layout);
     config.Read("View/Flat", &ret.flat);
@@ -184,7 +184,6 @@ void svSettings::save(wxConfigBase& config) const
 {
     config.Write("View/WheelZoom", long(wheelZoom));
     config.Write("View/InvertZoom", invertZoom);
-    config.Write("View/PanEmptyArea", panEmptyArea);
     config.Write("View/ShowGrid", showGrid);
     config.Write("View/Layout", layout);
     config.Write("View/Flat", flat);
@@ -447,7 +446,6 @@ svPreferencesDialog::svPreferencesDialog(wxWindow* parent, const svSettings& set
     auto *mouse = addSection("Mouse");
     m_wheel = addChoice(mouse, "Wheel", { "Scroll; zoom with Shift or Ctrl", "Scroll; zoom with Ctrl", "Zoom; scroll with Ctrl" });
     m_pan = addChoice(mouse, "Move the schematic by dragging with", { "Shift", "Ctrl", "Alt", "Only the middle button" });
-    m_empty = addCheckBox("Dragging an empty area moves the schematic too");
     m_invert = addCheckBox("Invert the direction of the zoom");
     auto *appearance = addSection("Appearance");
     m_buttons = addChoice(appearance, "Buttons over the schematic", { "Always visible", "Fade out when the mouse is still", "Hidden" });
@@ -543,7 +541,6 @@ void svPreferencesDialog::updateControls()
     m_wheel->SetSelection(int(m_settings.wheelZoom));
     m_pan->SetSelection(int(m_settings.panModifier));
     m_buttons->SetSelection(int(m_settings.buttons));
-    m_empty->SetValue(m_settings.panEmptyArea);
     m_invert->SetValue(m_settings.invertZoom);
     m_grid->SetValue(m_settings.showGrid);
     for (size_t i=0; i<SV_COMMAND_COUNT; i++)
@@ -556,7 +553,6 @@ void svPreferencesDialog::changed()
     m_settings.wheelZoom = svWheelZoom(m_wheel->GetSelection());
     m_settings.panModifier = svPanModifier(m_pan->GetSelection());
     m_settings.buttons = svButtonsMode(m_buttons->GetSelection());
-    m_settings.panEmptyArea = m_empty->GetValue();
     m_settings.invertZoom = m_invert->GetValue();
     m_settings.showGrid = m_grid->GetValue();
     m_onChange(m_settings);

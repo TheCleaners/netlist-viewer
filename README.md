@@ -9,8 +9,8 @@ The graphical representations helps to understand the electrical/electronic circ
 
 * Open a SPICE netlist from a file or paste its text (`File -> Paste SPICE netlist...`).
 * Automatic placement of the devices and routing of the wires. Different nets never overlap: they can only cross at a right angle, and connections are marked with a dot.
-* Move the devices with the left mouse button; click the right one while dragging to rotate them.
-* Scroll with the mouse wheel and zoom with SHIFT (or CTRL) and the wheel; move the schematic with SHIFT and the left mouse button, with the middle one or dragging an empty area. The buttons over the schematic zoom, show it all and open the preferences.
+* Move the devices with the left mouse button; click the right one while dragging to rotate them. To move more devices together, select them by drawing a rectangle around them, or with CTRL and a click.
+* Scroll with the mouse wheel and zoom with SHIFT (or CTRL) and the wheel; move the schematic with SHIFT and the left mouse button, or with the middle one. The buttons over the schematic zoom, show it all and open the preferences.
 * Undo and redo the changes to the positions of the devices (`Edit -> Undo`, `Edit -> Redo`).
 * Change the behavior of the mouse, the keys and the buttons (`View -> Preferences...`): to change a shortcut, double click it and press the new keys. The panels can be moved, stacked and detached. The window, the panels, the last folder and the choice to show everything in one sheet are remembered.
 * Save and load the schematic in the native NVS format.

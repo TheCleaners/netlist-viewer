@@ -462,6 +462,9 @@ struct svPlacement
     bool operator==(const svPlacement&) const = default;
 };
 
+//! The placements of some devices, by their index in the circuit.
+using svPlacements = std::vector<std::pair<size_t, svPlacement>>;
+
 class SpiceViewerCanvas: public wxWindow
 {
 public:
@@ -472,6 +475,7 @@ public:
         // the device being dragged (if any) is going to be deleted
         StopDragging();
 
+        m_selection.clear();
         m_ckt = ckt; 
         ResetView();
     }
@@ -502,12 +506,15 @@ public:
     void SetCommandHandler(std::function<void(svCommand)> handler)
         { m_commandHandler = std::move(handler); }
 
-    //! Sets the function called after the user moved or rotated a device, given by its index.
-    void SetMoveHandler(std::function<void(size_t, const svPlacement&, const svPlacement&)> handler)
+    //! Sets the function called after the user moved or rotated some devices, with the old and the new placements.
+    void SetMoveHandler(std::function<void(const svPlacements&, const svPlacements&)> handler)
         { m_moveHandler = std::move(handler); }
 
     //! Moves some devices, given by their indexes, and makes sure that they are visible.
-    void PlaceDevices(const std::vector<std::pair<size_t, svPlacement>>& placements);
+    void PlaceDevices(const svPlacements& placements);
+
+    void SelectAll();
+    void ClearSelection();
 
     //! Ends any operation with the mouse.
     void StopDragging();
@@ -528,7 +535,7 @@ private:        // event handlers
 private:        // misc vars
     std::function<void(const wxString&)> m_subcircuitHandler;
     std::function<void(svCommand)> m_commandHandler;
-    std::function<void(size_t, const svPlacement&, const svPlacement&)> m_moveHandler;
+    std::function<void(const svPlacements&, const svPlacements&)> m_moveHandler;
     svSettings m_settings;
     svCircuit m_ckt;
     wxPen m_gridPen;
@@ -561,13 +568,25 @@ private:        // vars for dragging
     svBaseDevice* m_pDraggedDev = nullptr;
     wxPoint m_ptDraggedDevOffset; // in pixel coords
     int m_idxDraggedDev = wxNOT_FOUND;
-    svPlacement m_dragStart;        // where the dragged device was
+    svPlacements m_dragStart;       // where the selected devices were
     bool m_panning = false;
     wxPoint m_lastPanPoint;
 
-    //! Moves the dragged device to the given grid position or to the closest valid one.
-    void MoveDraggedDevice(const wxPoint& gridPt);
+    //! Moves all the selected devices by the given distance in grid units, or by the closest valid one.
+    void MoveSelection(wxPoint delta);
+
+    //! Rotates all the selected devices around the dragged one.
+    void RotateSelection();
     void StartPanning(const wxPoint& pt);
+
+private:        // the selection
+    std::set<size_t> m_selection;           // indexes of the devices
+    bool m_selecting = false;               // is the user drawing a rectangle?
+    wxPoint m_selectionStart, m_selectionEnd;       // its corners, in window coordinates
+    std::set<size_t> m_previousSelection;   // the devices to select besides those in the rectangle
+
+    void UpdateSelection();
+    svPlacements GetSelectionPlacements() const;
 };
 
 // dialog where the user can paste (or type) the text of a SPICE netlist
@@ -641,7 +660,7 @@ private:
     {
         int item;                   // of the hierarchy
         bool flat;
-        std::vector<std::pair<size_t, svPlacement>> from, to;       // by index of the device
+        svPlacements from, to;
     };
     void AddMove(Move move);
 
@@ -862,7 +881,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
         // TODO: export routine for gEDA: http://geda.seul.org/wiki/geda:file_format_spec
 
     auto *editMenu = new wxMenu;
-    for (const svCommand command : { svCommand::Undo, svCommand::Redo, svCommand::Arrange })
+    for (const svCommand command : { svCommand::Undo, svCommand::Redo, svCommand::SelectAll, svCommand::Arrange })
     {
         const int id = SpiceViewer_FirstCommand + int(command);
         editMenu->Append(id, getCommandInfo(command).description);
@@ -870,6 +889,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
         Bind(wxEVT_UPDATE_UI, [this, command](wxUpdateUIEvent& event) {
             event.Enable(command == svCommand::Undo ? m_movesDone > 0 :
                          command == svCommand::Redo ? m_movesDone < m_moves.size() :
+                         command == svCommand::SelectAll ? m_current != wxNOT_FOUND :
                                                       m_current != wxNOT_FOUND && !IsFlat());
         }, id);
     }
@@ -921,8 +941,8 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
     m_settings = svSettings::load(*wxConfigBase::Get());
     m_canvas = new SpiceViewerCanvas(this, m_settings);
     m_canvas->SetCommandHandler([this](svCommand command) { Execute(command); });
-    m_canvas->SetMoveHandler([this](size_t device, const svPlacement& from, const svPlacement& to) {
-        AddMove({ m_current, IsFlat(), { { device, from } }, { { device, to } } });
+    m_canvas->SetMoveHandler([this](const svPlacements& from, const svPlacements& to) {
+        AddMove({ m_current, IsFlat(), from, to });
     });
     m_canvas->SetSubcircuitHandler([this](const wxString& instance) {
         const auto it = std::ranges::find_if(m_hierarchy, [&](const svHierarchyItem& item) {
@@ -1039,6 +1059,7 @@ void SpiceViewerFrame::Execute(svCommand command)
         m_preferences->Show();
         m_preferences->Raise();
         return;
+    case svCommand::SelectAll:   return m_canvas->SelectAll();
     case svCommand::Undo:        return UndoRedo(true);
     case svCommand::Redo:        return UndoRedo(false);
     case svCommand::Arrange:     return Arrange();
@@ -1076,7 +1097,7 @@ void SpiceViewerFrame::Arrange()
         return;
 
     const auto getPlacements = [](const svCircuit& circuit) {
-        std::vector<std::pair<size_t, svPlacement>> ret;
+        svPlacements ret;
         for (const auto* device : circuit.getDevices())
             ret.push_back({ ret.size(), { device->getGridPosition(), device->getRotation() } });
         return ret;
@@ -1099,6 +1120,8 @@ void SpiceViewerFrame::OnKey(wxKeyEvent& event)
     const auto command = m_tree->HasFocus() && isTreeKey ? std::nullopt : m_settings.findCommand(key);
     if (command)
         Execute(*command);
+    else if (event.GetKeyCode() == WXK_ESCAPE)
+        m_canvas->ClearSelection();
     else
         event.Skip();
 }
@@ -1494,9 +1517,17 @@ void SpiceViewerCanvas::OnPaint(wxPaintEvent &WXUNUSED(event))
     // NOTE: the devices reset the transformation of the graphics context, not the one of the DC
     dc.SetDeviceOrigin(m_offset.x, m_offset.y);
     if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
-        m_ckt.draw(gc.get(), m_gridSize, m_pDraggedDev ? m_idxDraggedDev : wxNOT_FOUND);
+        m_ckt.draw(gc.get(), m_gridSize, m_selection);
 
     dc.SetDeviceOrigin(0, 0);
+    if (m_selecting)
+        if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
+        {
+            const wxRect area(m_selectionStart, m_selectionEnd);
+            gc->SetPen(wxPen(wxColour(50, 110, 200), 1));
+            gc->SetBrush(wxBrush(wxColour(50, 110, 200, 40)));
+            gc->DrawRectangle(area.x, area.y, area.width, area.height);
+        }
     if (m_settings.buttons != svButtonsMode::Never && m_opacity > 0)
         if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
             m_buttons.draw(gc.get(), m_opacity, m_hovered);
@@ -1563,14 +1594,14 @@ void SpiceViewerCanvas::StartPanning(const wxPoint& pt)
 
 void SpiceViewerCanvas::OnMiddleDown(wxMouseEvent &event)
 {
-    if (!m_pDraggedDev && !m_panning)
+    if (!m_pDraggedDev && !m_panning && !m_selecting)
         StartPanning(event.GetPosition());
 }
 
 void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
 {
     SetFocus();
-    if (m_pDraggedDev || m_panning)
+    if (m_pDraggedDev || m_panning || m_selecting)
         return;
 
     if (m_settings.buttons != svButtonsMode::Never)
@@ -1580,18 +1611,39 @@ void SpiceViewerCanvas::OnMouseDown(wxMouseEvent &event)
     const bool modifier = (m_settings.panModifier == svPanModifier::Shift && event.ShiftDown()) ||
                           (m_settings.panModifier == svPanModifier::Ctrl && event.ControlDown()) ||
                           (m_settings.panModifier == svPanModifier::Alt && event.AltDown());
-    const int idx = modifier ? wxNOT_FOUND : HitTest(event.GetPosition());
-    if (idx == wxNOT_FOUND)
+    if (modifier)
     {
-        if (modifier || m_settings.panEmptyArea)
-            StartPanning(event.GetPosition());
+        StartPanning(event.GetPosition());
         return;
     }
+
+    // CTRL adds to the selection, unless it moves the schematic
+    const bool extend = m_settings.panModifier == svPanModifier::Ctrl ? event.ShiftDown() : event.ControlDown();
+    const int idx = HitTest(event.GetPosition());
+    if (idx == wxNOT_FOUND)
+    {
+        m_previousSelection = extend ? m_selection : std::set<size_t>();
+        m_selecting = true;
+        m_selectionStart = m_selectionEnd = event.GetPosition();
+        if (!HasCapture())
+            CaptureMouse();
+        UpdateSelection();
+        return;
+    }
+    if (extend)
+    {
+        if (m_selection.erase(idx) == 0)
+            m_selection.insert(idx);
+        Refresh();
+        return;
+    }
+    if (!m_selection.contains(idx))
+        m_selection = { size_t(idx) };
 
     // the device we're dragging:
     m_pDraggedDev = m_ckt.getDevices().at(idx);
     m_idxDraggedDev = idx;
-    m_dragStart = { m_pDraggedDev->getGridPosition(), m_pDraggedDev->getRotation() };
+    m_dragStart = GetSelectionPlacements();
     m_ckt.setFastRouting(true);
     if (!HasCapture())
         CaptureMouse();
@@ -1617,6 +1669,18 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
         return;
     }
 
+    if (m_selecting)
+    {
+        if (!event.LeftIsDown())
+        {
+            StopDragging();
+            return;
+        }
+        m_selectionEnd = event.GetPosition();
+        UpdateSelection();
+        return;
+    }
+
     if (!m_pDraggedDev)
     {
         SetHovered(m_settings.buttons != svButtonsMode::Never ? m_buttons.hitTest(event.GetPosition()) : std::nullopt);
@@ -1638,19 +1702,82 @@ void SpiceViewerCanvas::OnMouseMove(wxMouseEvent &event)
 
     // are we closer to another grid point?
     if (fabs(dx)>0.5 || fabs(dy)>0.5)
-        MoveDraggedDevice(m_pDraggedDev->getGridPosition() + wxPoint(wxRound(dx),wxRound(dy)));
+        MoveSelection(wxPoint(wxRound(dx), wxRound(dy)));
 }
 
-void SpiceViewerCanvas::MoveDraggedDevice(const wxPoint& gridPt)
+void SpiceViewerCanvas::MoveSelection(wxPoint delta)
 {
     // NOTE: the names of the nets are not drawn at negative coordinates
-    m_pDraggedDev->setGridPosition(
-        wxPoint(wxMax(gridPt.x, 1 - m_pDraggedDev->getLeftmostGridNodePosition()),
-                wxMax(gridPt.y, 1 - m_pDraggedDev->getTopmostGridNodePosition())));
+    for (const size_t i : m_selection)
+    {
+        const svBaseDevice* device = m_ckt.getDevices().at(i);
+        delta.x = std::max(delta.x, 1 - device->getLeftmostGridNodePosition() - device->getGridPosition().x);
+        delta.y = std::max(delta.y, 1 - device->getTopmostGridNodePosition() - device->getGridPosition().y);
+    }
+    for (const size_t i : m_selection)
+    {
+        svBaseDevice* device = m_ckt.getDevices().at(i);
+        device->setGridPosition(device->getGridPosition() + delta);
+    }
 
     m_ckt.updateBoundingBox();
     m_automaticView = false;        // the schematic must not move under the mouse
     Refresh();
+}
+
+void SpiceViewerCanvas::RotateSelection()
+{
+    const wxPoint center = m_pDraggedDev->getGridPosition();
+    for (const size_t i : m_selection)
+    {
+        svBaseDevice* device = m_ckt.getDevices().at(i);
+        const wxPoint pos = device->getGridPosition() - center;
+        device->setGridPosition(center + wxPoint(-pos.y, pos.x));
+        device->rotateClockwise();
+    }
+    MoveSelection(wxPoint(0, 0));       // they must be in a valid position
+}
+
+void SpiceViewerCanvas::UpdateSelection()
+{
+    wxRect area(m_selectionStart, m_selectionEnd);
+    area.Offset(-m_offset);
+    m_selection = m_previousSelection;
+    for (size_t i=0; i<m_ckt.getDevices().size(); i++)
+    {
+        // some symbols are just a line
+        wxRect device = m_ckt.getDevices()[i]->getRealBoundingBox(m_gridSize);
+        device.Inflate(1);
+        if (m_selectionStart != m_selectionEnd && device.Intersects(area))
+            m_selection.insert(i);
+    }
+    Refresh();
+}
+
+void SpiceViewerCanvas::SelectAll()
+{
+    StopDragging();
+    for (size_t i=0; i<m_ckt.getDevices().size(); i++)
+        m_selection.insert(i);
+    Refresh();
+}
+
+void SpiceViewerCanvas::ClearSelection()
+{
+    StopDragging();
+    m_selection.clear();
+    Refresh();
+}
+
+svPlacements SpiceViewerCanvas::GetSelectionPlacements() const
+{
+    svPlacements ret;
+    for (const size_t i : m_selection)
+    {
+        const svBaseDevice* device = m_ckt.getDevices().at(i);
+        ret.push_back({ i, { device->getGridPosition(), device->getRotation() } });
+    }
+    return ret;
 }
 
 void SpiceViewerCanvas::StopDragging()
@@ -1660,19 +1787,19 @@ void SpiceViewerCanvas::StopDragging()
     if (m_panning)
         SetCursor(wxCURSOR_CROSS);
 
-    const int idx = std::exchange(m_idxDraggedDev, wxNOT_FOUND);
-    const auto* device = std::exchange(m_pDraggedDev, nullptr);
-    m_panning = false;
+    m_idxDraggedDev = wxNOT_FOUND;
+    const bool dragged = std::exchange(m_pDraggedDev, nullptr) != nullptr;
+    m_panning = m_selecting = false;
     m_pressed.reset();
     m_ckt.setFastRouting(false);
     Refresh();
 
-    if (device && m_moveHandler)
-        if (const svPlacement end = { device->getGridPosition(), device->getRotation() }; end != m_dragStart)
-            m_moveHandler(idx, m_dragStart, end);
+    if (dragged && m_moveHandler)
+        if (const svPlacements end = GetSelectionPlacements(); end != m_dragStart)
+            m_moveHandler(m_dragStart, end);
 }
 
-void SpiceViewerCanvas::PlaceDevices(const std::vector<std::pair<size_t, svPlacement>>& placements)
+void SpiceViewerCanvas::PlaceDevices(const svPlacements& placements)
 {
     StopDragging();
 
@@ -1683,7 +1810,7 @@ void SpiceViewerCanvas::PlaceDevices(const std::vector<std::pair<size_t, svPlace
         device->setGridPosition(placement.pos);
     }
     m_ckt.updateBoundingBox();
-    if (placements.size() != 1)
+    if (placements.size() > 1 && placements.size() == m_ckt.getDevices().size())
     {
         ResetView();
         return;
@@ -1702,16 +1829,20 @@ void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
 {
     if (event.RightUp())
     {
-        // rotate the device being dragged
+        // rotate the devices being dragged
         if (m_pDraggedDev)
-        {
-            m_pDraggedDev->rotateClockwise();
-            MoveDraggedDevice(m_pDraggedDev->getGridPosition());
-        }
+            RotateSelection();
         return;
     }
-    if (event.MiddleUp() && m_pDraggedDev)
+    if (event.MiddleUp() && (m_pDraggedDev || m_selecting))
         return;
+
+    // a click on one of the selected devices, without moving them, selects only that one
+    if (event.LeftUp() && m_pDraggedDev && GetSelectionPlacements() == m_dragStart)
+    {
+        m_selection = { size_t(m_idxDraggedDev) };
+        m_dragStart = GetSelectionPlacements();
+    }
 
     const auto pressed = event.LeftUp() ? m_pressed : std::nullopt;
     StopDragging();
@@ -1721,7 +1852,7 @@ void SpiceViewerCanvas::OnMouseUp(wxMouseEvent &event)
 
 void SpiceViewerCanvas::OnMouseLeave(wxMouseEvent &WXUNUSED(event))
 {
-    if (!m_panning && !m_pDraggedDev)
+    if (!m_panning && !m_pDraggedDev && !m_selecting)
         SetHovered(std::nullopt);
 }
 

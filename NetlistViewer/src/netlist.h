@@ -392,7 +392,7 @@ public:     // drawing functions
     //! Draws this circuit on the given DC, with the given grid size
     //! (in pixels).
     void draw(wxGraphicsContext* gc, unsigned int gridSpacing, 
-              int selectedDevice = wxNOT_FOUND) const;
+              const std::set<size_t>& selectedDevices = {}) const;
 
     //! Returns the index of the first device whose (absolute) center point
     //! lies in the given rectangle.

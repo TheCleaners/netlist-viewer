@@ -20,7 +20,7 @@ enum class svCommand
 {
     ZoomIn, ZoomOut, ResetView, ActualSize,
     PanLeft, PanRight, PanUp, PanDown,
-    ToggleGrid, ToggleFlat, Up, Back, OpenNetlist, Preferences, Undo, Redo, Arrange,
+    ToggleGrid, ToggleFlat, Up, Back, OpenNetlist, Preferences, Undo, Redo, Arrange, SelectAll,
     COUNT
 };
 
@@ -73,7 +73,6 @@ struct svSettings
     svWheelZoom wheelZoom = svWheelZoom::ShiftOrCtrl;
     bool invertZoom = false;
     svPanModifier panModifier = svPanModifier::Shift;
-    bool panEmptyArea = true;       //!< Also dragging a point without devices moves the schematic.
     svButtonsMode buttons = svButtonsMode::Always;
     bool showGrid = true;
 
@@ -152,7 +151,7 @@ private:
     Handler m_onChange;
 
     class wxChoice *m_wheel, *m_pan, *m_buttons;
-    class wxCheckBox *m_invert, *m_empty, *m_grid;
+    class wxCheckBox *m_invert, *m_grid;
     class wxDataViewListCtrl* m_keys;           //!< A row for each command, in the same order.
 };
 
