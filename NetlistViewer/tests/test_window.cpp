@@ -14,6 +14,7 @@
 #include <wx/dataview.h>
 #include <wx/dcbuffer.h>
 #include <wx/display.h>
+#include <wx/file.h>
 #include <wx/filename.h>
 #include <wx/graphics.h>
 #include <wx/memconf.h>
@@ -38,6 +39,7 @@
 #include <boost/archive/text_oarchive.hpp>
 #include "netlist.h"
 #include "devices.h"
+#include "document.h"
 #include "router.h"
 
 // there's already a main() here
@@ -179,6 +181,7 @@ class WindowTest
     void testButtons();
     void testPreferences();
     void testMissingSubcircuit();
+    void testDocument();
 
 public:
     explicit WindowTest(SpiceViewerFrame* frame) : m_frame(frame), m_canvas(frame->m_canvas) {}
@@ -508,6 +511,60 @@ void WindowTest::testMissingSubcircuit()
     CHECK(m_frame->GetStatusBar()->GetStatusText().Contains("not defined"));
 }
 
+void WindowTest::testDocument()
+{
+    open();
+    m_frame->ShowCircuit(1);
+    processEvents();
+    const wxString path = wxFileName::CreateTempFileName("netlistviewer");
+
+    drag(0, 3);
+    const auto moved = placements();
+    m_canvas->ZoomTo(47, wxPoint(100, 100));
+    m_canvas->Pan(wxPoint(-30, 20));
+    const auto view = m_canvas->GetView();
+    const wxPoint offset = m_canvas->m_offset;
+    CHECK(view && m_frame->SaveDocument(path));
+
+    open();
+    CHECK(m_frame->m_current == 0 && !m_canvas->GetView());
+    CHECK(m_frame->OpenDocument(path));
+    CHECK(m_frame->m_current == 1 && placements() == moved && m_frame->m_moves.empty());
+    CHECK(m_canvas->m_gridSize == 47 && m_canvas->m_offset == offset);
+
+    // the devices moved in the flat view too
+    open();
+    key('F');
+    CHECK(m_frame->IsFlat());
+    drag(1, 2);
+    const auto flat = placements();
+    const auto flatView = m_canvas->GetView();
+    CHECK(m_frame->SaveDocument(path));
+    key('F');
+    open();
+    CHECK(m_frame->OpenDocument(path));
+    CHECK(m_frame->IsFlat() && placements() == flat && m_canvas->GetView() == flatView);
+    key('F');
+
+    // the files of the old versions contain only one circuit
+    {
+        std::ofstream os(path.ToStdString());
+        boost::archive::text_oarchive archive(os);
+        svDeviceFactory::registerAllDevicesForSerialization(archive);
+        archive << std::as_const(m_canvas->m_ckt);
+    }
+    const size_t devices = count();
+    open();
+    CHECK(m_frame->OpenDocument(path));
+    CHECK(m_frame->m_hierarchy.size() == 1 && count() == devices);
+
+    // nothing changes if the file can't be read
+    wxFile(path, wxFile::write).Write("garbage");
+    wxLogNull noLog;
+    CHECK(!m_frame->OpenDocument(path) && count() == devices);
+    wxRemoveFile(path);
+}
+
 void WindowTest::run()
 {
     processEvents(300);
@@ -520,6 +577,7 @@ void WindowTest::run()
     testButtons();
     testPreferences();
     testMissingSubcircuit();
+    testDocument();
 }
 
 int main(int argc, char** argv)

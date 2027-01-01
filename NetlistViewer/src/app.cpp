@@ -28,6 +28,7 @@
 #include <wx/aboutdlg.h>
 #include <wx/dcbuffer.h>
 #include <wx/display.h>
+#include <wx/file.h>
 #include <wx/dcmemory.h>
 #include <wx/image.h>
 #include <wx/log.h>
@@ -36,6 +37,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "document.h"
 #include "flatten.h"
 #include "ltspice.h"
 #include "settings.h"
@@ -47,7 +49,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <functional>
 #include <memory>
 #include <expected>
@@ -516,6 +517,10 @@ public:
     void SelectAll();
     void ClearSelection();
 
+    //! Returns what is shown; it's not set if the whole schematic is.
+    std::optional<svView> GetView() const;
+    void SetView(const svView& view);
+
     //! Ends any operation with the mouse.
     void StopDragging();
 
@@ -616,6 +621,10 @@ public:
     void OnPasteNetlist(wxCommandEvent& event);
     void OnOpenNVS(wxCommandEvent& event);
     void OnExportNVS(wxCommandEvent& event);
+
+    //! Reads or writes a file in the native format; returns false after showing an error.
+    bool OpenDocument(const wxString& path);
+    bool SaveDocument(const wxString& path);
     void OnExportLTspice(wxCommandEvent& event);
     void OnQuit(wxCommandEvent& event);
 
@@ -629,7 +638,8 @@ private:
 
     //! Changes the available circuits and shows the first one; the last ones, if missing is not
     //! zero, are those which are used but not defined.
-    void SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing = 0);
+    void SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing = 0,
+                     std::map<size_t, svCircuit> flatCircuits = {}, size_t current = 0);
 
     //! Shows the circuit of the given item of the hierarchy.
     void ShowCircuit(int item, bool addToHistory = true);
@@ -873,7 +883,7 @@ SpiceViewerFrame::SpiceViewerFrame(const wxString& title)
                      "Paste the text of a SPICE netlist to view");
     fileMenu->Append(SpiceViewer_OpenNVS, "Open NVS...", "Open a schematic in the native NetlistViewer format (NVS)");
     fileMenu->AppendSeparator();
-    fileMenu->Append(SpiceViewer_Export, "Export to NVS...", "Export the schematic to a native NetlistViewer format (NVS)");
+    fileMenu->Append(SpiceViewer_Export, "Export to NVS...", "Save all the circuits and the view in the native format (NVS)");
     fileMenu->Append(SpiceViewer_ExportLTspice, "Export to &LTspice...", "Export the schematic to the LTspice format (ASC)");
     fileMenu->AppendSeparator();
     fileMenu->Append(SpiceViewer_Quit, "E&xit\tAlt-X", "Quit this program");
@@ -1176,7 +1186,8 @@ bool SpiceViewerFrame::ShowParsedNetlist(svCircuitArray& subcktArray)
     return true;
 }
 
-void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing)
+void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, size_t missing,
+                                  std::map<size_t, svCircuit> flatCircuits, size_t current)
 {
     m_canvas->StopDragging();
     m_moves.clear();
@@ -1187,7 +1198,7 @@ void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, 
     m_firstMissing = circuits.size() - missing;
     m_hierarchy = buildHierarchy(circuits);
     m_history.clear();
-    m_flatCircuits.clear();
+    m_flatCircuits = std::move(flatCircuits);
     m_current = wxNOT_FOUND;
 
     // each item follows its parent
@@ -1205,7 +1216,9 @@ void SpiceViewerFrame::SetCircuits(const svCircuitArray& circuits, bool placed, 
     }
     if (!m_treeItems.empty())
         m_tree->Expand(m_treeItems[0]);
-    ShowCircuit(0);
+    const int item = current < m_hierarchy.size() ? int(current) : 0;
+    ShowCircuit(item);
+    m_tree->EnsureVisible(m_treeItems[item]);
 }
 
 void SpiceViewerFrame::ShowCircuit(int item, bool addToHistory)
@@ -1286,29 +1299,44 @@ void SpiceViewerFrame::OnOpenNVS(wxCommandEvent& WXUNUSED(event))
         return;     // the user changed idea...
     RememberFolder(openFileDialog.GetPath());
 
-    // proceed loading the file chosen by the user:
-    std::ifstream ifs((const char*)openFileDialog.GetPath());
-    if (!ifs.fail())
-    {
-        try {
-            boost::archive::text_iarchive ia(ifs);
-            svDeviceFactory::registerAllDevicesForSerialization(ia);
+    OpenDocument(openFileDialog.GetPath());
+}
 
-            // read class state from archive
-            svCircuit ckt;
-            ia >> ckt;
-            SetCircuits({ ckt }, true);
-        } 
-        catch (const std::exception& e)
-        {
-            wxLogError("Error while importing the NVS file: %s", e.what());
-        }
-    }
-    else
+bool SpiceViewerFrame::OpenDocument(const wxString& path)
+{
+    wxFile file(path);
+    std::string contents;
+    if (file.IsOpened() && file.Length() > 0)
     {
-        wxLogError("Error while trying to open the NVS file '%s'", openFileDialog.GetPath());
-        return;
+        contents.resize(file.Length());
+        if (file.Read(contents.data(), contents.size()) != ssize_t(contents.size()))
+            contents.clear();
     }
+    if (contents.empty())
+    {
+        wxLogError("Error while trying to open the NVS file '%s'", path);
+        return false;
+    }
+
+    auto document = loadDocument(contents);
+    if (!document)
+    {
+        wxLogError("Error while importing the NVS file: %s", document.error());
+        return false;
+    }
+
+    if (document->oldFormat)
+    {
+        SetCircuits(document->circuits, true);
+        return true;
+    }
+
+    m_settings.flat = document->flat;
+    SetSettings(m_settings);
+    SetCircuits(document->circuits, false, document->missing, std::move(document->flatCircuits), document->current);
+    if (document->view)
+        m_canvas->SetView(*document->view);
+    return true;
 }
 
 void SpiceViewerFrame::OnExportNVS(wxCommandEvent& WXUNUSED(event))
@@ -1321,28 +1349,32 @@ void SpiceViewerFrame::OnExportNVS(wxCommandEvent& WXUNUSED(event))
         return;     // the user changed idea...
     RememberFolder(saveFileDialog.GetPath());
 
-    // save data to archive
-    std::ofstream ofs((const char*)saveFileDialog.GetPath());
-    if (!ofs.fail())
-    {
-        try {
-            boost::archive::text_oarchive oa(ofs);
-            svDeviceFactory::registerAllDevicesForSerialization(oa);
+    SaveDocument(saveFileDialog.GetPath());
+}
 
-            // write class instance to archive
-            oa << m_canvas->GetCircuit();
-        }
-        catch (const boost::archive::archive_exception& e)
-        {
-            // NOTE: this is typically a logic error in the program!
-            wxLogError("Error while exporting in NVS format: %s", e.what());
-        }
-    }
-    else
+bool SpiceViewerFrame::SaveDocument(const wxString& path)
+{
+    if (m_current == wxNOT_FOUND)
+        return false;
+    SaveCurrentCircuit();
+
+    svDocument document;
+    document.circuits = m_circuits;
+    document.flatCircuits = m_flatCircuits;
+    document.missing = m_circuits.size() - m_firstMissing;
+    document.current = m_current;
+    document.flat = m_settings.flat;
+    document.view = m_canvas->GetView();
+
+    // the previous file is replaced only if everything is written
+    const std::string contents = saveDocument(document);
+    wxTempFile file(path);
+    if (!file.IsOpened() || !file.Write(contents.data(), contents.size()) || !file.Commit())
     {
-        wxLogError("Error while saving the NVS file '%s'", saveFileDialog.GetPath());
-        return;
+        wxLogError("Error while saving the NVS file '%s'", path);
+        return false;
     }
+    return true;
 }
 
 void SpiceViewerFrame::OnExportLTspice(wxCommandEvent& WXUNUSED(event))
@@ -1531,6 +1563,22 @@ void SpiceViewerCanvas::OnPaint(wxPaintEvent &WXUNUSED(event))
     if (m_settings.buttons != svButtonsMode::Never && m_opacity > 0)
         if (const std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc)
             m_buttons.draw(gc.get(), m_opacity, m_hovered);
+}
+
+std::optional<svView> SpiceViewerCanvas::GetView() const
+{
+    if (m_automaticView)
+        return std::nullopt;
+    const wxSize size = GetClientSize();
+    return svView{ m_zoom, wxRealPoint((size.x/2.0 - m_offset.x)/m_gridSize, (size.y/2.0 - m_offset.y)/m_gridSize) };
+}
+
+void SpiceViewerCanvas::SetView(const svView& view)
+{
+    SetZoom(view.gridSize);
+    const wxSize size = GetClientSize();
+    m_offset = wxPoint(wxRound(size.x/2.0 - view.center.x*m_gridSize), wxRound(size.y/2.0 - view.center.y*m_gridSize));
+    m_automaticView = false;
 }
 
 // ----------------------------------------------------------------------------

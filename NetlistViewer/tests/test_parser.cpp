@@ -25,6 +25,7 @@
 
 #include "netlist.h"
 #include "devices.h"
+#include "document.h"
 #include "router.h"
 #include "flatten.h"
 #include "ltspice.h"
@@ -1076,6 +1077,8 @@ static void testSettings()
     CHECK(!buttons.hitTest(wxPoint(400, 300)));
 }
 
+static std::string describe(const svCircuit& circuit);
+
 static void testNVS()
 {
     svCircuit ckt;
@@ -1098,6 +1101,18 @@ static void testNVS()
     CHECK(loaded.getDevices().at(1)->getDescription() == "5V AC 1");
     CHECK(loaded.getDevices().at(1)->getParameters() == "5 AC 1");
 
+    // the files of the old versions can still be opened, also if they come from Windows
+    std::string windows;
+    for (const char c : good)
+        windows += c == '\n' ? std::string("\r\n") : std::string(1, c);
+    for (const std::string& old : { good, windows })
+    {
+        const auto document = loadDocument(old);
+        CHECK(document && document->oldFormat && document->circuits.size() == 1);
+        if (document)
+            CHECK(describe(document->circuits[0]) == describe(loaded));
+    }
+
     // corrupted files can be refused or not but must not crash
     for (size_t i=0; i<good.size(); i++)
     {
@@ -1112,6 +1127,67 @@ static void testNVS()
             if (loadNVS(bad, corrupted))
                 corrupted.updateBoundingBox();
         }
+    }
+}
+
+//! Returns what can be seen of a circuit.
+static std::string describe(const svCircuit& circuit)
+{
+    std::string ret = circuit.getName() + "\n";
+    for (const auto* dev : circuit.getDevices())
+    {
+        ret += (dev->getReference() + " " + dev->getDescription()).ToStdString();
+        for (const svNode& node : dev->getNodes())
+            ret += " " + node;
+        ret += " [" + dev->getParameters() + "] " + std::to_string(dev->getGridPosition().x) + "," +
+               std::to_string(dev->getGridPosition().y) + "," + std::to_string(dev->getRotation()) + "\n";
+    }
+    for (const auto& group : circuit.getGroups())
+        ret += group.name + " " + std::to_string(group.devices.size()) + "\n";
+    for (const auto& directive : circuit.getDirectives())
+        ret += directive + "\n";
+    return ret;
+}
+
+static void testDocument()
+{
+    svDocument document;
+    CHECK(svParserSPICE().parse(document.circuits,
+        "V1 in 0 5\nX1 in out amp g=2\nX2 out o2 unknown\n.model D1 D\n"
+        ".subckt amp a b g=1\n.param r={g*1k}\nR1 a b {r}\nD1 b 0 D1\nE1 b 0 a 0 100k\n.ends"));
+    document.missing = addMissingSubcircuits(document.circuits);
+    CHECK(document.circuits.size() == 3 && document.missing == 1);
+    document.circuits[0].placeDevices(SVPA_PLACE_NON_OVERLAPPED);
+    document.flatCircuits[0] = flattenCircuit(document.circuits, 0);
+    document.current = 1;
+    document.flat = true;
+    document.view = svView{ 55.5, wxRealPoint(-3.25, 7) };
+
+    const std::string saved = saveDocument(document);
+    const auto loaded = loadDocument(saved);
+    CHECK(loaded.has_value() && !loaded->oldFormat);
+    if (!loaded)
+        return;
+    CHECK(loaded->circuits.size() == 3 && loaded->flatCircuits.size() == 1);
+    for (size_t i=0; i<loaded->circuits.size() && i<document.circuits.size(); i++)
+        CHECK(describe(loaded->circuits[i]) == describe(document.circuits[i]));
+    CHECK(loaded->flatCircuits.contains(0) && describe(loaded->flatCircuits.at(0)) == describe(document.flatCircuits.at(0)));
+    CHECK(loaded->missing == 1 && loaded->current == 1 && loaded->flat && loaded->view == document.view);
+    // the definitions of the subcircuits are needed to expand them again
+    CHECK(describe(flattenCircuit(loaded->circuits, 0)) == describe(flattenCircuit(document.circuits, 0)));
+
+    CHECK(!loadDocument(""));
+    CHECK(!loadDocument("not a schematic"));
+    CHECK(!loadDocument("NetlistViewer document 1"));
+    CHECK(!loadDocument("NetlistViewer document 99\n"));
+
+    // the damaged files are refused
+    for (size_t i=0; i<saved.size(); i+=7)
+    {
+        CHECK(!loadDocument(saved.substr(0, i)));
+        std::string bad(saved);
+        bad[i] = bad[i] == '9' ? '1' : '9';
+        CHECK(!loadDocument(bad) || i < saved.find('\n'));     // e.g. a leading zero of the checksum
     }
 }
 
@@ -1187,6 +1263,7 @@ int main(int argc, char** argv)
     testTopLevel();
     testRandomLayouts();
     testNVS();
+    testDocument();
     testLTspice();
     testPowerNodes();
     testLTspiceImport();

@@ -15,7 +15,7 @@ The graphical representations helps to understand the electrical/electronic circ
 * Scroll with the mouse wheel and zoom with SHIFT (or CTRL) and the wheel; move the schematic with SHIFT and the left mouse button, or with the middle one. The buttons over the schematic zoom, show it all and open the preferences.
 * Undo and redo the changes to the positions of the devices (`Edit -> Undo`, `Edit -> Redo`).
 * Change the behavior of the mouse, the keys and the buttons (`View -> Preferences...`): to change a shortcut, double click it and press the new keys. The panels can be moved, stacked and detached. The window, the panels, the last folder and the choice to show everything in one sheet are remembered.
-* Save and load the schematic in the native NVS format.
+* Save and load all the circuits in the native NVS format, with the moved devices, the shown circuit, the zoom and the flat view. The files of the old versions can still be opened; the old versions can't open the new ones.
 * Render a netlist to a PNG image from the command line:
 
 ```

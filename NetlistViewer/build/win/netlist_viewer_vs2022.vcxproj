@@ -41,6 +41,7 @@
     <ClCompile Include="..\..\src\flatten.cpp" />
     <ClCompile Include="..\..\src\ltspice.cpp" />
     <ClCompile Include="..\..\src\ltspiceimport.cpp" />
+    <ClCompile Include="..\..\src\document.cpp" />
     <ClCompile Include="..\..\src\netlist.cpp" />
     <ClCompile Include="..\..\src\router.cpp" />
     <ClCompile Include="..\..\src\settings.cpp" />
@@ -50,6 +51,7 @@
     <ClInclude Include="..\..\src\devices.h" />
     <ClInclude Include="..\..\src\flatten.h" />
     <ClInclude Include="..\..\src\ltspice.h" />
+    <ClInclude Include="..\..\src\document.h" />
     <ClInclude Include="..\..\src\netlist.h" />
     <ClInclude Include="..\..\src\router.h" />
     <ClInclude Include="..\..\src\settings.h" />
